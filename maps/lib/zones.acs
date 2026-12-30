@@ -1,0 +1,1399 @@
+// maps/lib/zones.acs
+// System: chaoscore-hns
+// The zone script of Hide and Seek's large maps: a round is played in a home zone, neighbouring zones open with the seeker count, seekers wait in the home's pen.
+//
+// One source for every map. A map's own script is
+//     #include "zcommon.acs"
+//     #include "zones.acs"
+// and its zones, borders, gates, pens and spots are a table, maps/<name>-zones.toml, that
+// tools/zone_table.py turns into the "zonetable.acs" this file includes (tools/map-lumps.py does it
+// for a maps.toml entry with a `zones` key). Rules, cvars, table format, tests: docs/maps/zones.md.
+//
+// It is HNSQUAD's script (maps/hnsquad.acs) with the ring of four quadrants replaced by a graph of
+// up to 31 zones. What the engine does at a round start, and why no start is trusted, is written at
+// the top of that file and holds here unchanged: the map is saved with every gate and pen door shut,
+// "ZN_Round" (OPEN) opens what the round needs, and what lasts between rounds lives in the map's own
+// global array.
+#include "zonetable.acs"
+
+#define ZN_TEAM_SEEKERS   1     // TEAMINFO: 0 Hiding Team, 1 Seeking Team
+#define ZN_MAXPLAYERS     64
+#define ZN_INSTANT        4096  // mover speed: there within the tic
+#define ZN_DOOR_SPEED     16
+#define ZN_SPOT_RADIUS    48    // a spot counts as taken with a player this near (map units)
+#define ZN_CELL_SHIFT     7     // players are sorted into cells of 128 units: a spot's reach touches 2 x 2 at most
+#define ZN_CELLS          256   // buckets of the cell table (a power of two)
+#define ZN_NAMES_PER_LINE 4     // open zones named per line of the round message
+
+#define ZN_MSG_INFO       9511  // HudMessage ids (the gameplay code uses 2, 7, 3000+, 9000-9004, 9900; HNSQUAD 9501-9503)
+#define ZN_MSG_COUNT      9512
+#define ZN_MSG_ZONE       9514
+// Heights (HudMessage y) of the lines at the top middle, all below the HUD's "ability in use" bar (SBARINFO.txt):
+// its two rows end 32 of the status bar's 200 units down, drawn at a whole-number scale no larger than the
+// screen height / 200 (sbarinfo.cpp:1017, v_video.cpp:1402): the bar never reaches further down than 0.16 of the
+// screen height, on any width, resolution or HUD scale (exactly 0.16 on 16:10 screens).
+#define ZN_Y_ZONE         0.18  // the zone line
+#define ZN_Y_HOME         0.24  // the round start's home name (BIGFONT), and the warm-up line
+#define ZN_Y_OPEN         0.30  // under it: "Home zone", the open zones, the player count
+#define ZN_HUD_TICS       12    // how often a client looks up its own zone
+
+// Defaults of the hns_zone_* cvars, used when the gameplay pk3 loaded is older than they are
+// (src/CVARINFO.txt holds the same numbers).
+#define ZN_DEF_AREA       1000  // floor per player, in 1000 square units (the old rule, ZN_FloorNeed)
+// hns_zone_seeker_area and hns_zone_hider_area have no stand-in here on purpose: a gameplay pk3
+// without them reads 0 for both, and both 0 is the old rule (players x hns_zone_area), see ZN_FloorNeed.
+#define ZN_DEF_HIDETIME   10
+#define ZN_MAX_POS_SECS   60    // longest interval of the position samples
+#define ZN_MAX_HIDETIME   120
+
+#define ZN_MODE_CYCLE     0
+#define ZN_MODE_RANDOM    1
+#define ZN_MODE_FIXED     2
+
+// Where a body is (ZN_Where): a zone's index, or
+#define ZN_NOWHERE        -1    // in no zone's polygon
+#define ZN_ABSENT         -2    // not in the game
+#define ZN_PEN            -10   // ZN_PEN - z: in zone z's pen
+
+// ---- what lasts between rounds: zn_g[], the global array the table names
+#define ZN_G_MAGIC        0     // ZN_MAGIC (the table's own) once the array is set up
+#define ZN_G_ROUND        1     // rounds played on this map since the server started
+#define ZN_G_BAGPOS       2     // how many of the bag are used
+#define ZN_G_LASTHOME     3     // the home of the round before
+#define ZN_G_BAG          8     // 8..38: the shuffled order of the zones that can be a home
+#define ZN_G_LASTOPEN     40    // 40..70: the round each zone was last open in
+
+// ---- this round (map variables: BEHAVIOR is reloaded at every round start)
+int zn_ready;                   // 1 once the gates are set and the players placed
+int zn_round;                   // 1 in a round, 0 in warm-up or a mode without rounds
+int zn_home = -1;
+int zn_mask;                    // bit z set: zone z is open
+int zn_released;                // 1 once the home's pen opened
+int zn_opened;                  // how many zones are open
+int zn_order[ZN_ZONES];         // the open zones in the order they opened (the home first)
+int zn_cap;                     // the open zones' area
+int zn_need;                    // the area the round needs (ZN_FloorNeed)
+int zn_dist[ZN_ZONES];          // borders between each zone and the home
+int zn_spots[ZN_ZONES];         // hider spots found per zone
+int zn_penspots[ZN_ZONES];      // seeker spots found per pen
+int zn_px[ZN_MAXPLAYERS];       // ZN_ReadPlayers: position, team, place of every player in the game
+int zn_py[ZN_MAXPLAYERS];
+int zn_pz[ZN_MAXPLAYERS];
+int zn_pteam[ZN_MAXPLAYERS];
+int zn_pat[ZN_MAXPLAYERS];      // ZN_Where's answer, or ZN_ABSENT
+int zn_seekers;                 // seekers ZN_ReadPlayers counted
+int zn_load[ZN_ZONES];          // hiders per zone
+int zn_head[ZN_CELLS];          // the cell table: first player of each bucket, -1 none
+int zn_next[ZN_MAXPLAYERS];     // the next player of the same bucket
+int zn_cell[ZN_MAXPLAYERS];     // the bucket a player is in
+int zn_first[ZN_ZONES];         // placing: the spot a zone's search began at, and how many it has tried.
+int zn_tried[ZN_ZONES];         // A spot is tried once per layout, so a layout tries each spot once at most
+int zn_penfirst;                // the same for the home's pen
+int zn_pentried;
+int zn_force;                   // test: 1 = ZN_Layout places every player again (ZN_TestCost)
+// round statistics (the HNSSTAT line)
+int zn_t0;                      // Timer() when the round was laid out
+int zn_hiders0;                 // players in the round when it began
+int zn_seekers0;
+int zn_wins[2];                 // each team's wins when it began
+int zn_caught;                  // hiders that died in it
+int zn_ended;                   // 1 once the engine ended the round
+int zn_closed;                  // 1 once the round's HNSSTAT line is written: deaths no longer count
+int zn_named[ZN_MAXPLAYERS];    // 1 once the player's HNSPLAYER line of this round is written
+int zn_fragger[ZN_MAXPLAYERS];  // the player who fragged this one, + 1 (from the engine's frag event; 0 none)
+
+// A server cvar that must be 1 or more; def when it is not, or when this gameplay pk3 does not
+// define it (GetCVar then gives 0).
+function int ZN_CVar (str name, int def)
+{
+	int value = GetCVar(name);
+	if (value < 1)
+		return def;
+	return value;
+}
+
+function int ZN_IsOpen (int z)
+{
+	return (zn_mask >> z) & 1;
+}
+
+// 1 when the point (map units) is inside polygon p. A ray to the east is counted against every
+// edge; where an edge crosses the point's height comes from FixedDiv and FixedMul, which keep 64
+// bits inside, so coordinates up to 32767 cannot overflow.
+function int ZN_InPoly (int p, int x, int y)
+{
+	if (x < zn_p_x0[p] || x > zn_p_x1[p] || y < zn_p_y0[p] || y > zn_p_y1[p])
+		return 0;
+	int end = zn_p_first[p] + zn_p_count[p];
+	int inside = 0;
+	int j = end - 1;
+	for (int i = zn_p_first[p]; i < end; i++)
+	{
+		int yi = zn_vy[i];
+		int yj = zn_vy[j];
+		if ((yi > y) != (yj > y))
+		{
+			if (x < zn_vx[i] + FixedMul(FixedDiv(y - yi, yj - yi), zn_vx[j] - zn_vx[i]))
+				inside = !inside;
+		}
+		j = i;
+	}
+	return inside;
+}
+
+// Where a point (fixed point) is: a zone's index, ZN_PEN - z in zone z's pen, ZN_NOWHERE in no
+// polygon. Pens are looked at first (a pen may lie inside its zone's polygon), the home's first of
+// all (several zones may share one pen room, as HNSQUAD's hub).
+function int ZN_Where (int x, int y)
+{
+	int ix = x >> 16;
+	int iy = y >> 16;
+	int p;
+	if (zn_home >= 0)
+	{
+		p = zn_pen_poly[zn_home];
+		if (p >= 0)
+		{
+			if (ZN_InPoly(p, ix, iy))
+				return ZN_PEN - zn_home;
+		}
+	}
+	for (p = 0; p < ZN_PENPOLYS; p++)
+		if (ZN_InPoly(p, ix, iy))
+			return ZN_PEN - zn_p_zone[p];
+	for (p = ZN_PENPOLYS; p < ZN_POLYS; p++)
+		if (ZN_InPoly(p, ix, iy))
+			return zn_p_zone[p];
+	return ZN_NOWHERE;
+}
+
+// A place as text, for the log: a zone's id, "pen:<id>", "nowhere".
+function str ZN_PlaceId (int at)
+{
+	if (at >= 0)
+		return zn_id[at];
+	if (at <= ZN_PEN)
+		return StrParam(s:"pen:", s:zn_id[ZN_PEN - at]);
+	return "nowhere";
+}
+
+function void ZN_CountSpots (void)
+{
+	for (int z = 0; z < ZN_ZONES; z++)
+	{
+		int k = 0;
+		while (k < zn_spot_max[z] && IsTIDUsed(zn_spot_tid[z] + k))
+			k++;
+		zn_spots[z] = k;
+		k = 0;
+		while (k < zn_pen_max[z] && IsTIDUsed(zn_pen_tid[z] + k))
+			k++;
+		zn_penspots[z] = k;
+	}
+}
+
+// ---- the cell table: which players stand near a spot, without asking all 64 per spot
+function int ZN_CellOf (int cx, int cy)
+{
+	return (cx * 31 + cy) & (ZN_CELLS - 1);
+}
+
+function void ZN_CellPut (int p)
+{
+	int c = ZN_CellOf(zn_px[p] >> (16 + ZN_CELL_SHIFT), zn_py[p] >> (16 + ZN_CELL_SHIFT));
+	zn_cell[p] = c;
+	zn_next[p] = zn_head[c];
+	zn_head[c] = p;
+}
+
+function void ZN_CellTake (int p)
+{
+	int c = zn_cell[p];
+	int q = zn_head[c];
+	if (q == p)
+	{
+		zn_head[c] = zn_next[p];
+		return;
+	}
+	while (q >= 0)
+	{
+		if (zn_next[q] == p)
+		{
+			zn_next[q] = zn_next[p];
+			return;
+		}
+		q = zn_next[q];
+	}
+}
+
+// Fills zn_px/py/pz/pteam/pat, zn_load, zn_seekers and the cell table, and starts the spot searches
+// anew. Returns the hiders. Leaves the activator on the last player read.
+function int ZN_ReadPlayers (void)
+{
+	int hiders = 0;
+	int i;
+	zn_seekers = 0;
+	for (i = 0; i < ZN_ZONES; i++)
+	{
+		zn_load[i] = 0;
+		zn_tried[i] = 0;
+		zn_first[i] = 0;
+		if (zn_spots[i] > 1)
+			zn_first[i] = Random(0, zn_spots[i] - 1);
+	}
+	zn_pentried = 0;
+	zn_penfirst = Random(0, 255);
+	for (i = 0; i < ZN_CELLS; i++)
+		zn_head[i] = -1;
+	for (i = 0; i < ZN_MAXPLAYERS; i++)
+	{
+		zn_pat[i] = ZN_ABSENT;
+		if (!PlayerInGame(i))
+			continue;
+		if (PlayerIsSpectator(i))
+			continue;
+		if (!SetActivatorToPlayer(i))
+			continue;
+		zn_px[i] = GetActorX(0);
+		zn_py[i] = GetActorY(0);
+		zn_pz[i] = GetActorZ(0);
+		zn_pteam[i] = PlayerTeam();
+		zn_pat[i] = ZN_Where(zn_px[i], zn_py[i]);
+		ZN_CellPut(i);
+		if (zn_pteam[i] == ZN_TEAM_SEEKERS)
+			zn_seekers++;
+		else
+		{
+			hiders++;
+			if (zn_pat[i] >= 0)
+				zn_load[zn_pat[i]]++;
+		}
+	}
+	return hiders;
+}
+
+// No player stands on the spot (by the positions ZN_ReadPlayers took).
+function int ZN_SpotFree (int tid)
+{
+	int sx = GetActorX(tid) >> 16;
+	int sy = GetActorY(tid) >> 16;
+	int cx1 = (sx + ZN_SPOT_RADIUS) >> ZN_CELL_SHIFT;
+	int cy0 = (sy - ZN_SPOT_RADIUS) >> ZN_CELL_SHIFT;
+	int cy1 = (sy + ZN_SPOT_RADIUS) >> ZN_CELL_SHIFT;
+	for (int cx = (sx - ZN_SPOT_RADIUS) >> ZN_CELL_SHIFT; cx <= cx1; cx++)
+	{
+		for (int cy = cy0; cy <= cy1; cy++)
+		{
+			for (int p = zn_head[ZN_CellOf(cx, cy)]; p >= 0; p = zn_next[p])
+			{
+				int dx = (zn_px[p] >> 16) - sx;
+				int dy = (zn_py[p] >> 16) - sy;
+				if (dx > -ZN_SPOT_RADIUS && dx < ZN_SPOT_RADIUS && dy > -ZN_SPOT_RADIUS && dy < ZN_SPOT_RADIUS)
+					return 0;
+			}
+		}
+	}
+	return 1;
+}
+
+// Where a player of this team must not stay: 0 fine, 1 needs a hider spot, 2 needs the home's pen.
+// Seekers belong in the home's pen until it opens, then anywhere open; hiders in an open zone, and
+// in the home's pen only once it is open. Another zone's pen is a sealed room all round long, and a
+// place in no zone's polygon is nobody's.
+function int ZN_Misplaced (int team, int at)
+{
+	int fine = 0;
+	if (at == ZN_PEN - zn_home)
+		fine = team == ZN_TEAM_SEEKERS || zn_released;
+	else if (at >= 0)
+	{
+		fine = ZN_IsOpen(at);
+		if (team == ZN_TEAM_SEEKERS && !zn_released)
+			fine = 0;
+	}
+	if (zn_force)
+		fine = 0;
+	if (fine)
+		return 0;
+	if (team == ZN_TEAM_SEEKERS)
+		return 2;
+	return 1;
+}
+
+// Moves the activator, player p, onto the spot (never a telefrag: 0 when someone stands there).
+function int ZN_MoveTo (int p, int tid)
+{
+	if (!ZN_SpotFree(tid))
+		return 0;
+	if (!SetActorPosition(0, GetActorX(tid), GetActorY(tid), GetActorZ(tid), 0))
+		return 0;
+	SetActorAngle(0, GetActorAngle(tid));
+	SetActorVelocity(0, 0, 0, 0, 0, 0);
+	ZN_CellTake(p);
+	zn_px[p] = GetActorX(tid);
+	zn_py[p] = GetActorY(tid);
+	ZN_CellPut(p);
+	return 1;
+}
+
+// Moves player p (a seeker) to a free spot of the home's pen. Returns 0 when none took the player.
+function int ZN_PlaceSeeker (int p)
+{
+	if (zn_home < 0)
+		return 0;
+	if (!SetActivatorToPlayer(p))
+		return 0;
+	int count = zn_penspots[zn_home];
+	while (zn_pentried < count)
+	{
+		int tid = zn_pen_tid[zn_home] + (zn_penfirst + zn_pentried) % count;
+		zn_pentried++;
+		if (!ZN_MoveTo(p, tid))
+			continue;
+		zn_pat[p] = ZN_PEN - zn_home;
+		return 1;
+	}
+	return 0;
+}
+
+// Moves player p to a free hider spot of the open zone that holds the fewest hiders for its area
+// (hiders / area, compared without dividing: area is at most 30 000 000, see tools/zone_table.py;
+// a tie goes to the home, then to the zone earlier in the table). The player's own place is not
+// counted. Returns the zone, or -1 when no spot took the player.
+function int ZN_PlaceHider (int p)
+{
+	if (!SetActivatorToPlayer(p))
+		return -1;
+	int from = zn_pat[p];
+	if (from >= 0)
+		zn_load[from]--;
+	while (true)
+	{
+		int best = -1;
+		for (int z = 0; z < ZN_ZONES; z++)
+		{
+			if (!ZN_IsOpen(z) || zn_tried[z] >= zn_spots[z])
+				continue;   // closed, or every spot of it was tried
+			if (best < 0)
+			{
+				best = z;
+				continue;
+			}
+			int mine = zn_load[z] * zn_area[best];
+			int theirs = zn_load[best] * zn_area[z];
+			if (mine < theirs || (mine == theirs && z == zn_home))
+				best = z;
+		}
+		if (best < 0)
+			break;
+		while (zn_tried[best] < zn_spots[best])
+		{
+			int tid = zn_spot_tid[best] + (zn_first[best] + zn_tried[best]) % zn_spots[best];
+			zn_tried[best]++;
+			if (!ZN_MoveTo(p, tid))
+				continue;
+			zn_pat[p] = best;
+			zn_load[best]++;
+			return best;
+		}
+	}
+	if (from >= 0)
+		zn_load[from]++;
+	return -1;
+}
+
+// Slab s (a gate's or a pen door's sector plane) to its open or its shut height.
+function void ZN_SetSlab (int s, int isOpen, int speed)
+{
+	int z = zn_s_shut[s];
+	if (isOpen)
+		z = zn_s_open[s];
+	int neg = z < 0;
+	if (neg)
+		z = -z;
+	if (zn_s_floor[s])
+		Floor_MoveToValue(zn_s_tag[s], speed, z, neg);
+	else
+		Ceiling_MoveToValue(zn_s_tag[s], speed, z, neg);
+}
+
+// Lamp colour of a slab's recesses: 0 shut (red), 1 open (green), 2 about to open (amber).
+function void ZN_Lamp (int s, int state)
+{
+	if (zn_s_lamp[s] < 1)
+		return;
+	if (state == 1)
+		Sector_SetColor(zn_s_lamp[s], 112, 255, 112);
+	else if (state == 2)
+		Sector_SetColor(zn_s_lamp[s], 255, 200, 80);
+	else
+		Sector_SetColor(zn_s_lamp[s], 255, 80, 80);
+}
+
+// The gates for zn_mask (a border's gates are open when both its zones are) and the pen doors: all
+// shut for the hold, or (doorsOpen) the home's open; with no home (warm-up) every pen's. One mover
+// per sector and call: a sector whose plane is moving refuses a second move in the same tic.
+function void ZN_SetGates (int doorsOpen)
+{
+	for (int s = 0; s < ZN_SLABS; s++)
+	{
+		int owner = zn_s_owner[s];
+		if (owner >= 0)
+		{
+			int both = ZN_IsOpen(zn_b_a[owner]) && ZN_IsOpen(zn_b_b[owner]);
+			ZN_SetSlab(s, both, ZN_INSTANT);
+			ZN_Lamp(s, both);
+			continue;
+		}
+		int mine = zn_home < 0 || -1 - owner == zn_home;
+		ZN_SetSlab(s, doorsOpen && mine, ZN_INSTANT);
+		if (doorsOpen)
+			ZN_Lamp(s, mine);
+		else
+			ZN_Lamp(s, mine * 2);
+	}
+	zn_released = doorsOpen;
+	// A border without a gate between an open and a closed zone: nothing holds the players in.
+	for (int b = 0; b < ZN_BORDERS; b++)
+	{
+		if (zn_b_gates[b] > 0 || ZN_IsOpen(zn_b_a[b]) == ZN_IsOpen(zn_b_b[b]))
+			continue;
+		Log(s:"ZONES unguarded border ", s:zn_id[zn_b_a[b]], s:"|", s:zn_id[zn_b_b[b]],
+			s:": no gate between an open and a closed zone");
+	}
+}
+
+function void ZN_OpenPen (int speed)
+{
+	for (int s = 0; s < ZN_SLABS; s++)
+	{
+		if (-1 - zn_s_owner[s] != zn_home)
+			continue;
+		ZN_SetSlab(s, 1, speed);
+		ZN_Lamp(s, 1);
+	}
+}
+
+// 1 when slab s (a gate or a pen door) is open by the round's layout (as ZN_SetGates and ZN_OpenPen set it).
+function int ZN_SlabOpen (int s)
+{
+	int owner = zn_s_owner[s];
+	if (owner >= 0)
+		return ZN_IsOpen(zn_b_a[owner]) && ZN_IsOpen(zn_b_b[owner]);
+	return zn_released && (zn_home < 0 || -1 - owner == zn_home);
+}
+
+// A player pressed use on a gate's or a pen door's face (the map gives those faces
+// ACS_ExecuteAlways "ZN_Use" with the slab's tag). Shut, the door is locked as the engine shows a
+// locked door: a line on the user's screen and the player's *usefail sound (Doom's locked-door sound,
+// misc/keytry; a_keys.cpp P_CheckKeys). Open, it stands open all round: nothing to do.
+script "ZN_Use" (int tag)
+{
+	for (int s = 0; s < ZN_SLABS; s++)
+	{
+		if (zn_s_tag[s] != tag)
+			continue;
+		int isOpen = ZN_SlabOpen(s);
+		if (GetCVar("hns_zone_log") && isOpen)
+			Log(s:"ZONES use tag ", d:tag, s:" player ", d:PlayerNumber(), s:" open");
+		else if (GetCVar("hns_zone_log"))
+			Log(s:"ZONES use tag ", d:tag, s:" player ", d:PlayerNumber(), s:" locked");
+		if (isOpen)
+			terminate;
+		int owner = zn_s_owner[s];
+		ActivatorSound("*usefail", 127);
+		if (owner < 0 && zn_home >= 0 && -1 - owner != zn_home)
+			Print(s:"This door is locked this round");
+		else if (owner < 0)
+			Print(s:"This door is locked until the seekers are let out");
+		else
+		{
+			int shut = zn_b_a[owner];
+			if (ZN_IsOpen(shut))
+				shut = zn_b_b[owner];
+			Print(s:"This door is locked: ", s:zn_colour[shut], s:zn_name[shut], s:"\c- is closed this round");
+		}
+		terminate;
+	}
+}
+
+// A new shuffled order of the zones that can be a home; it never starts with the home just played.
+function void ZN_NewBag (void)
+{
+	int n = 0;
+	int i;
+	for (i = 0; i < ZN_ZONES; i++)
+	{
+		if (!zn_canhome[i])
+			continue;
+		zn_g[ZN_G_BAG + n] = i;
+		n++;
+	}
+	for (i = n - 1; i > 0; i--)
+	{
+		int j = Random(0, i);
+		int t = zn_g[ZN_G_BAG + i];
+		zn_g[ZN_G_BAG + i] = zn_g[ZN_G_BAG + j];
+		zn_g[ZN_G_BAG + j] = t;
+	}
+	if (n > 1 && zn_g[ZN_G_ROUND] > 0 && zn_g[ZN_G_BAG] == zn_g[ZN_G_LASTHOME])
+	{
+		int k = Random(1, n - 1);
+		zn_g[ZN_G_BAG] = zn_g[ZN_G_BAG + k];
+		zn_g[ZN_G_BAG + k] = zn_g[ZN_G_LASTHOME];
+	}
+	zn_g[ZN_G_BAGPOS] = 0;
+}
+
+// Sets the global array up when it is not this table's (ZN_MAGIC is made from the table's zones)
+// or its bag is not the homes, each once.
+function void ZN_InitGlobals (void)
+{
+	int seen = 0;
+	for (int i = 0; i < ZN_HOMES; i++)
+	{
+		int z = zn_g[ZN_G_BAG + i];
+		if (z >= 0 && z < ZN_ZONES)
+			seen |= 1 << z;
+	}
+	if (zn_g[ZN_G_MAGIC] == ZN_MAGIC && seen == ZN_HOMEMASK && zn_g[ZN_G_BAGPOS] >= 0 && zn_g[ZN_G_BAGPOS] <= ZN_HOMES)
+		return;
+	zn_g[ZN_G_MAGIC] = ZN_MAGIC;
+	zn_g[ZN_G_ROUND] = 0;
+	zn_g[ZN_G_LASTHOME] = -1;
+	for (int q = 0; q < ZN_ZONES; q++)
+		zn_g[ZN_G_LASTOPEN + q] = 0;
+	ZN_NewBag();
+}
+
+// hns_zone_mode: 0 every home once in a shuffled order, then a new order; 1 any home; 2 always
+// zone hns_zone_fixed (1 = the table's first zone), when that zone can be a home.
+function int ZN_PickHome (void)
+{
+	int mode = GetCVar("hns_zone_mode");
+	if (mode == ZN_MODE_FIXED)
+	{
+		int fixed = GetCVar("hns_zone_fixed") - 1;
+		if (fixed < 0) fixed = 0;
+		if (fixed >= ZN_ZONES) fixed = ZN_ZONES - 1;
+		if (zn_canhome[fixed])
+			return fixed;
+		Log(s:"ZONES hns_zone_fixed ", d:fixed + 1, s:" (", s:zn_id[fixed], s:") cannot be a home: it has no pen. Taking the next of the cycle");
+	}
+	if (mode == ZN_MODE_RANDOM)
+		return ZN_RandomHome();
+	if (zn_g[ZN_G_BAGPOS] >= ZN_HOMES)
+		ZN_NewBag();
+	int home = zn_g[ZN_G_BAG + zn_g[ZN_G_BAGPOS]];
+	zn_g[ZN_G_BAGPOS]++;
+	return home;
+}
+
+// Any zone that can be a home, at random (the warm-up's: the cycle of homes is left alone).
+function int ZN_RandomHome (void)
+{
+	int pick = Random(0, ZN_HOMES - 1);
+	for (int z = 0; z < ZN_ZONES; z++)
+	{
+		if (!zn_canhome[z])
+			continue;
+		if (pick == 0)
+			return z;
+		pick--;
+	}
+	return 0;
+}
+
+// 1 when zone a opens before zone b: the one open longest ago, then the one nearer the home, then
+// the lower index.
+function int ZN_Before (int a, int b)
+{
+	int la = zn_g[ZN_G_LASTOPEN + a];
+	int lb = zn_g[ZN_G_LASTOPEN + b];
+	if (la != lb)
+		return la < lb;
+	if (zn_dist[a] != zn_dist[b])
+		return zn_dist[a] < zn_dist[b];
+	return a < b;
+}
+
+// The floor a round needs, in 1000 square units: seekers x hns_zone_seeker_area or hiders x
+// hns_zone_hider_area, whichever is larger. The seekers set the size: the floor they can search in a
+// round is what they can cover, so the map grows with the seekers, not with the hiders they look for
+// (more hiders on a larger map would only be harder to find). The hiders' term is a floor, so that a
+// big crowd of hiders still has room to hide; with the defaults it is the smaller term unless the
+// hiders outnumber the seekers four to one. Either cvar 0 leaves its term out; both 0 (or a gameplay
+// pk3 older than them, where GetCVar gives 0) is the old rule: every player x hns_zone_area.
+function int ZN_FloorNeed (int players, int seekers)
+{
+	int perSeeker = GetCVar("hns_zone_seeker_area");
+	int perHider = GetCVar("hns_zone_hider_area");
+	if (perSeeker < 1 && perHider < 1)
+		return players * ZN_CVar("hns_zone_area", ZN_DEF_AREA);
+	int need = 0;
+	if (perSeeker > 0)
+		need = seekers * perSeeker;
+	int hiders = players - seekers;
+	if (perHider > 0 && hiders > 0)
+	{
+		if (hiders * perHider > need)
+			need = hiders * perHider;
+	}
+	return need;
+}
+
+// Sets zn_mask, zn_order, zn_opened, zn_cap, zn_need: the home, then one zone more for as long as
+// the open ones are too small for the round (ZN_FloorNeed; never past hns_zone_max), are
+// fewer than hns_zone_min, or hold fewer spots than there are hiders. The zone added is a closed
+// one with a border to an open one (ZN_Before picks among them), so the open zones always hang
+// together. No dice: the same history gives the same choice.
+function void ZN_ChooseOpen (int home, int players, int hiders, int seekers)
+{
+	int z;
+	for (z = 0; z < ZN_ZONES; z++)
+		zn_dist[z] = ZN_ZONES;
+	zn_dist[home] = 0;
+	int seen = 1 << home;
+	int ring = seen;
+	int d = 0;
+	while (ring)
+	{
+		d++;
+		int next = 0;
+		for (z = 0; z < ZN_ZONES; z++)
+			if ((ring >> z) & 1)
+				next |= zn_adj[z];
+		next &= ~seen;
+		for (z = 0; z < ZN_ZONES; z++)
+			if ((next >> z) & 1)
+				zn_dist[z] = d;
+		seen |= next;
+		ring = next;
+	}
+
+	int least = GetCVar("hns_zone_min");
+	int most = GetCVar("hns_zone_max");
+	zn_need = ZN_FloorNeed(players, seekers);
+	zn_mask = 1 << home;
+	zn_cap = zn_area[home];
+	zn_order[0] = home;
+	zn_opened = 1;
+	int room = zn_spots[home];
+	while (zn_opened < ZN_ZONES)
+	{
+		int more = 0;
+		if (room < hiders || zn_opened < least)
+			more = 1;
+		else if (zn_cap < zn_need)
+			more = most < 1 || zn_opened < most;
+		if (!more)
+			break;
+		int edge = 0;
+		for (z = 0; z < ZN_ZONES; z++)
+			if (ZN_IsOpen(z))
+				edge |= zn_adj[z];
+		edge &= ~zn_mask;
+		if (!edge)
+			break;
+		int best = -1;
+		for (z = 0; z < ZN_ZONES; z++)
+		{
+			if (!((edge >> z) & 1))
+				continue;
+			if (best < 0)
+				best = z;
+			else if (ZN_Before(z, best))
+				best = z;
+		}
+		zn_mask |= 1 << best;
+		zn_cap += zn_area[best];
+		room += zn_spots[best];
+		zn_order[zn_opened] = best;
+		zn_opened++;
+	}
+}
+
+// Everything open: warm-up, and modes without rounds.
+function void ZN_OpenAll (void)
+{
+	zn_home = -1;
+	zn_mask = ZN_ALLMASK;
+	zn_cap = 0;
+	zn_opened = ZN_ZONES;
+	for (int z = 0; z < ZN_ZONES; z++)
+	{
+		zn_order[z] = z;
+		zn_cap += zn_area[z];
+	}
+	ZN_SetGates(1);
+}
+
+// The open zones by name, the home first, for the players.
+function str ZN_OpenNames (void)
+{
+	str s = "";
+	for (int n = 0; n < zn_opened; n++)
+	{
+		if (n > 0 && n % ZN_NAMES_PER_LINE == 0)
+			s = StrParam(s:s, s:"\cu,\n");
+		else if (n > 0)
+			s = StrParam(s:s, s:"\cu, ");
+		s = StrParam(s:s, s:zn_colour[zn_order[n]], s:zn_name[zn_order[n]]);
+	}
+	return s;
+}
+
+// The open zones by id, the home first, for the log: "lab,vault".
+function str ZN_OpenIds (void)
+{
+	str s = "";
+	for (int n = 0; n < zn_opened; n++)
+	{
+		if (n > 0)
+			s = StrParam(s:s, s:",");
+		s = StrParam(s:s, s:zn_id[zn_order[n]]);
+	}
+	return s;
+}
+
+// Lays the map out for a round: gates, lamps, seekers into the home's pen, hiders into the open
+// zones. Returns the number of players it could not place (0 unless every spot is taken).
+// players, seekers: the counts the floor is worked out for (0 = the real ones; a test sets them).
+// A spot is refused while a player stands on it, and tried once; when that player was moved away
+// later in the same pass the spot is free after all, so players left over get one more pass.
+function int ZN_Layout (int home, int players, int doorsOpen, int seekers)
+{
+	zn_home = home;
+	int hiders = ZN_ReadPlayers();
+	zn_hiders0 = hiders;
+	zn_seekers0 = zn_seekers;
+	if (players <= 0)
+		players = hiders + zn_seekers;
+	if (seekers <= 0)
+		seekers = zn_seekers;
+	if (seekers > players)
+		seekers = players;
+	ZN_ChooseOpen(home, players, hiders, seekers);
+	ZN_SetGates(doorsOpen);
+	int moved = 0;
+	int failed = 0;
+	int logging = GetCVar("hns_zone_log");
+	int force = zn_force;
+	for (int pass = 0; pass < 2; pass++)
+	{
+		failed = 0;
+		for (int i = 0; i < ZN_MAXPLAYERS; i++)
+		{
+			if (zn_pat[i] == ZN_ABSENT)
+				continue;
+			int wrong = ZN_Misplaced(zn_pteam[i], zn_pat[i]);
+			if (!wrong)
+				continue;
+			int from = zn_pat[i];
+			int done;
+			if (wrong == 2)
+				done = ZN_PlaceSeeker(i);
+			else
+				done = ZN_PlaceHider(i) >= 0;
+			if (done)
+				moved++;
+			else
+				failed++;
+			if (logging)
+				Log(s:"ZONES move player ", d:i, s:" team ", d:zn_pteam[i], s:" from ", s:ZN_PlaceId(from),
+					s:" to ", s:ZN_PlaceId(zn_pat[i]), s:" done ", d:done);
+		}
+		if (!failed)
+			break;
+		zn_force = 0;
+		zn_pentried = 0;
+		for (int z = 0; z < ZN_ZONES; z++)
+			zn_tried[z] = 0;
+	}
+	zn_force = force;
+	SetActivator(0, AAPTR_NULL);
+	str what = StrParam(s:"ZONES round ", d:zn_g[ZN_G_ROUND]);
+	if (!zn_round)
+		what = "ZONES warm-up";
+	Log(s:what, s:" home ", s:zn_id[home], s:" players ", d:players,
+		s:" hiders ", d:hiders, s:" seekers ", d:seekers, s:" need ", d:zn_need, s:" area ", d:zn_cap,
+		s:" open ", s:ZN_OpenIds(), s:" moved ", d:moved, s:" failed ", d:failed);
+	return failed;
+}
+
+// One log line per player: where they stand and whether they may.
+function void ZN_LogPlayers (void)
+{
+	ZN_ReadPlayers();
+	SetActivator(0, AAPTR_NULL);
+	int bad = 0;
+	int force = zn_force;
+	zn_force = 0;
+	for (int i = 0; i < ZN_MAXPLAYERS; i++)
+	{
+		if (zn_pat[i] == ZN_ABSENT)
+			continue;
+		int ok = 1;
+		if (zn_round)
+			ok = !ZN_Misplaced(zn_pteam[i], zn_pat[i]);
+		if (!ok)
+			bad++;
+		Log(s:"ZONES player ", d:i, s:" team ", d:zn_pteam[i], s:" in ", s:ZN_PlaceId(zn_pat[i]),
+			s:" at ", d:zn_px[i] >> 16, s:" ", d:zn_py[i] >> 16, s:" ", d:zn_pz[i] >> 16, s:" ok ", d:ok);
+	}
+	zn_force = force;
+	Log(s:"ZONES check open ", s:ZN_OpenIds(), s:" outside ", d:bad);
+}
+
+function void ZN_Announce (int players, int seekers)
+{
+	SetFont("BIGFONT");
+	HudMessageBold(s:zn_colour[zn_home], s:zn_name[zn_home];
+		HUDMSG_FADEOUT, ZN_MSG_INFO, CR_WHITE, 1.5, ZN_Y_HOME, 6.0, 1.0);
+	SetFont("SMALLFONT");
+	// The seekers first: their number sets how much is open (ZN_FloorNeed).
+	HudMessageBold(s:"\cjHome zone\n\cjOpen: ", s:ZN_OpenNames(), s:"\n\ck", d:seekers, s:" seekers\cu, ", d:players - seekers, s:" hiders";
+		HUDMSG_FADEOUT, ZN_MSG_INFO + 2, CR_WHITE, 1.5, ZN_Y_OPEN, 6.0, 1.0);
+}
+
+// Text as one word of a log line: every byte outside "!" to "~", and "%" itself, as %XX (hex), so
+// that a name with spaces or colour codes still leaves every field key=value. Decoded with any URL
+// decoder (Python: urllib.parse.unquote).
+function str ZN_LogWord (str text)
+{
+	str out = "";
+	int count = StrLen(text);
+	for (int i = 0; i < count; i++)
+	{
+		int c = GetChar(text, i) & 255;
+		if (c > 32 && c < 127 && c != '%')
+			out = StrParam(s:out, c:c);
+		else if (c < 16)
+			out = StrParam(s:out, s:"%0", x:c);
+		else
+			out = StrParam(s:out, s:"%", x:c);
+	}
+	return out;
+}
+
+// "HNSPLAYER": a player's name, once per round (the other lines only carry the number).
+function void ZN_NamePlayer (int p)
+{
+	if (zn_named[p])
+		return;
+	zn_named[p] = 1;
+	Log(s:"HNSPLAYER v=1 round=", d:zn_g[ZN_G_ROUND], s:" p=", d:p, s:" bot=", d:PlayerIsBot(p),
+		s:" name=", s:ZN_LogWord(StrParam(n:p + 1)));
+}
+
+// What a round start does before the hold: counts, picks the home, lays the map out, remembers.
+function void ZN_Begin (int home, int players, int doorsOpen, int seekers)
+{
+	zn_round = 1;
+	zn_ended = 0;
+	zn_closed = 0;
+	zn_caught = 0;
+	zn_g[ZN_G_ROUND]++;
+	ZN_Layout(home, players, doorsOpen, seekers);
+	for (int z = 0; z < ZN_ZONES; z++)
+		if (ZN_IsOpen(z))
+			zn_g[ZN_G_LASTOPEN + z] = zn_g[ZN_G_ROUND];
+	zn_g[ZN_G_LASTHOME] = home;
+	zn_t0 = Timer();
+	zn_wins[0] = GetTeamProperty(0, TPROP_WinCount);
+	zn_wins[1] = GetTeamProperty(ZN_TEAM_SEEKERS, TPROP_WinCount);
+	for (int i = 0; i < ZN_MAXPLAYERS; i++)
+		if (zn_pat[i] != ZN_ABSENT)
+			ZN_NamePlayer(i);
+	zn_ready = 1;
+}
+
+// Round start (and map load). Warm-up and modes without rounds: everything open.
+script "ZN_Round" OPEN
+{
+	ZN_CountSpots();
+	ZN_InitGlobals();
+	if (GetCVar("hns_zone_log"))
+	{
+		for (int z = 0; z < ZN_ZONES; z++)
+			Log(s:"ZONES zone ", d:z + 1, s:" ", s:zn_id[z], s:" area ", d:zn_area[z], s:" spots ", d:zn_spots[z],
+				s:" penspots ", d:zn_penspots[z], s:" home ", d:zn_canhome[z], s:" lastopen ", d:zn_g[ZN_G_LASTOPEN + z]);
+	}
+	int rounds = GetCVar("teamlms") || GetCVar("lastmanstanding");
+	if (!rounds || GetGamemodeState() != GAMESTATE_INPROGRESS)
+	{
+		// The table, for whoever reads the log without it: once per map load. A map load always
+		// lands here: it sets Team LMS back to "waiting for players" (p_setup.cpp:4714), and the
+		// round starts after it only reset the map.
+		for (int n = 0; n < ZN_ZONES; n++)
+			Log(s:"HNSZONE v=1 map=", n:PRINTNAME_LEVEL, s:" id=", s:zn_id[n], s:" name=", s:zn_logname[n],
+				s:" area=", d:zn_area[n], s:" spots=", d:zn_spots[n], s:" pen=", d:zn_pen_max[n] > 0);
+		if (!rounds || GetCVar("hns_zone_warmup_open"))
+		{
+			ZN_OpenAll();
+			zn_ready = 1;
+			Log(s:"ZONES warm-up: all zones open");
+			terminate;
+		}
+		// Warm-up of a round mode: laid out as a round for the bodies there are now, around a home
+		// picked at random (the cycle of homes is left for the rounds), every pen door open, and laid
+		// out again whenever the count changes. Ends with the warm-up: a round start reloads the scripts.
+		// Hiders and seekers are counted apart: a player changing teams changes the need (ZN_FloorNeed).
+		int home = ZN_RandomHome();
+		int count = -1;
+		while (TRUE)
+		{
+			int now = ZN_ReadPlayers() * (ZN_MAXPLAYERS + 1) + zn_seekers;
+			if (now != count)
+			{
+				count = now;
+				ZN_Layout(home, 0, 1, 0);
+				zn_ready = 1;
+			}
+			Delay(35);
+		}
+	}
+	int players = GetCVar("hns_zone_players");
+	ZN_Begin(ZN_PickHome(), players, 0, 0);
+	if (GetCVar("hns_zone_log"))
+		ZN_LogPlayers();
+	if (players <= 0)
+		players = zn_hiders0 + zn_seekers0;
+	ZN_Announce(players, zn_seekers0);
+
+	// The seekers wait in the home's pen while the hiders hide.
+	int hide = ZN_CVar("hns_zone_hidetime", ZN_DEF_HIDETIME);
+	if (hide > ZN_MAX_HIDETIME) hide = ZN_MAX_HIDETIME;
+	for (; hide > 0; hide--)
+	{
+		HudMessageBold(s:"\cuHiders \cqhave \cg", d:hide, s:" \cfseconds \cqto hide before the \ckSeekers \cqare deployed!";
+			HUDMSG_PLAIN, ZN_MSG_COUNT, CR_UNTRANSLATED, 1.5, 0.5, 1.2);
+		Delay(35);
+	}
+	ZN_OpenPen(ZN_DOOR_SPEED);
+	zn_released = 1;
+	SetFont("BIGFONT");
+	HudMessageBold(s:"\cgSeekers have been let out!"; HUDMSG_FADEOUT, ZN_MSG_COUNT, CR_UNTRANSLATED, 1.5, 0.5, 2.0, 3.0);
+	SetFont("SMALLFONT");
+	Log(s:"ZONES seekers released");
+}
+
+// A body spawned after the round was laid out (the round's own spawns end here too, already placed).
+function void ZN_Guard (void)
+{
+	int p = PlayerNumber();
+	if (p < 0 || !zn_round)
+		return;
+	ZN_NamePlayer(p);
+	int at = ZN_Where(GetActorX(0), GetActorY(0));
+	int wrong = ZN_Misplaced(PlayerTeam(), at);
+	if (!wrong)
+		return;
+	ZN_ReadPlayers();
+	if (wrong == 2)
+		ZN_PlaceSeeker(p);
+	else
+		ZN_PlaceHider(p);
+	Log(s:"ZONES late player ", d:p, s:" from ", s:ZN_PlaceId(at), s:" to ", s:ZN_PlaceId(zn_pat[p]));
+}
+
+script "ZN_Enter" ENTER
+{
+	while (!zn_ready)
+		Delay(1);
+	ZN_Guard();
+	if (!zn_round && zn_home < 0)
+		HudMessage(s:"\cjWarm-up: \cuall zones are open";
+			HUDMSG_FADEOUT, ZN_MSG_INFO, CR_WHITE, 1.5, ZN_Y_HOME, 4.0, 1.0);
+	else if (!zn_round)
+		HudMessage(s:"\cjWarm-up: \cuopen as a round of \ck", d:zn_seekers0, s:" seekers\cu, ", d:zn_hiders0, s:" hiders\n\cjOpen: ", s:ZN_OpenNames();
+			HUDMSG_FADEOUT, ZN_MSG_INFO, CR_WHITE, 1.5, ZN_Y_HOME, 4.0, 1.0);
+}
+
+script "ZN_Respawn" RESPAWN
+{
+	while (!zn_ready)
+		Delay(1);
+	ZN_Guard();
+}
+
+// A hider that dies in the round was caught: the round statistics count it and "HNSCATCH" says
+// where. The killer is the player the engine's frag event named ("ZN_Event"; AActor::Die sends it
+// before it starts DEATH scripts, p_interaction.cpp:584 and :729), read a tic later to be safe; -1
+// when no other player fragged the hider (the world, the hider's own weapon, a test hook). Deaths
+// count until the round's statistics are written, two tics after the engine ended the round: when
+// a script kills the last hider, the engine's round end runs before this script.
+script "ZN_Death" DEATH
+{
+	if (!zn_round || zn_closed || PlayerTeam() == ZN_TEAM_SEEKERS)
+		terminate;
+	zn_caught++;
+	int p = PlayerNumber();
+	int t = (Timer() - zn_t0) / 35;
+	int x = GetActorX(0);
+	int y = GetActorY(0);
+	int z = GetActorZ(0);
+	int at = ZN_Where(x, y);
+	Delay(1);
+	int killer = zn_fragger[p] - 1;
+	zn_fragger[p] = 0;
+	int kbot = 0;
+	if (killer >= 0)
+		kbot = PlayerIsBot(killer);
+	str zone = "-1";
+	if (at >= 0)
+		zone = zn_id[at];
+	Log(s:"HNSCATCH v=1 map=", n:PRINTNAME_LEVEL, s:" round=", d:zn_g[ZN_G_ROUND], s:" t=", d:t, s:" victim=", d:p,
+		s:" vbot=", d:PlayerIsBot(p), s:" killer=", d:killer, s:" kbot=", d:kbot, s:" x=", d:x >> 16, s:" y=", d:y >> 16,
+		s:" z=", d:z >> 16, s:" zone=", s:zone);
+}
+
+// The round's line of statistics, written when the engine ends the round (gamemode.cpp
+// GAMEMODE_Tick starts EVENT scripts with GAMEEVENT_ROUND_ENDS when the state goes from "in
+// progress" to the result sequence). The winner is the team whose win count the engine raised
+// (lastmanstanding.cpp: TEAM_SetWinCount for the last team with living players); "none" is a draw.
+// It waits two tics so that the last catch's line stands before it.
+// Fixed prefix, named fields; later versions only add fields at the end. docs/maps/zones.md.
+script "ZN_Event" (int type, int arg1, int arg2) EVENT
+{
+	if (type == GAMEEVENT_PLAYERFRAGS)
+	{
+		// p_interaction.cpp:584 AActor::Die: the activator fragged player arg1 (not for a suicide,
+		// nor for a telefrag at the level start)
+		if (arg1 >= 0 && arg1 < ZN_MAXPLAYERS)
+			zn_fragger[arg1] = PlayerNumber() + 1;
+		terminate;
+	}
+	if (!zn_round || zn_ended)
+		terminate;
+	if (type == GAMEEVENT_ROUND_ABORTED)
+	{
+		// Not reached in Team LMS: a round there only leaves "in progress" for the result sequence
+		// (joinqueue.cpp:263 falls back only for a team without players, which has no living
+		// player either, so the win at :234 comes first) or because the map is left, and then the
+		// event comes after the next map's scripts are loaded (p_setup.cpp:4714, then
+		// GAMEMODE_Tick). "ZN_Unload" has that case; plain LMS gets here.
+		zn_ended = 1;
+		Log(s:"ZONES round ", d:zn_g[ZN_G_ROUND], s:" aborted");
+		terminate;
+	}
+	if (type != GAMEEVENT_ROUND_ENDS)
+		terminate;
+	zn_ended = 1;
+	int secs = (Timer() - zn_t0) / 35;
+	Delay(2);
+	zn_closed = 1;
+	str winner = "none";
+	if (GetTeamProperty(0, TPROP_WinCount) > zn_wins[0])
+		winner = "hiders";
+	else if (GetTeamProperty(ZN_TEAM_SEEKERS, TPROP_WinCount) > zn_wins[1])
+		winner = "seekers";
+	Log(s:"HNSSTAT v=1 map=", n:PRINTNAME_LEVEL, s:" round=", d:zn_g[ZN_G_ROUND], s:" home=", s:zn_id[zn_home],
+		s:" open=", s:ZN_OpenIds(), s:" area=", d:zn_cap, s:" hiders=", d:zn_hiders0, s:" seekers=", d:zn_seekers0,
+		s:" winner=", s:winner, s:" secs=", d:secs, s:" caught=", d:zn_caught, s:" need=", d:zn_need);
+}
+
+// The map is left in the middle of a round (changemap, the map rotation, an exit): the round has
+// no statistics line, the log says why. The engine runs this before it leaves (g_level.cpp
+// G_ChangeLevel). A new game ("map <lump>" in the console) does not run it and clears the global
+// array as well (g_level.cpp G_InitNew), so such a round just stops in the log and the next one is
+// round 1 again.
+script "ZN_Unload" UNLOADING
+{
+	if (!zn_round || zn_ended)
+		terminate;
+	zn_ended = 1;
+	Log(s:"ZONES round ", d:zn_g[ZN_G_ROUND], s:" aborted");
+}
+
+// One "HNSPOS" line for player p when they are alive in the round: where they are, for heat maps.
+// vanished: the gameplay code's "isVanished" item (VANISH.acs gives it when a hider vanishes and
+// takes it back at "HNS_Visible"; the Tactician's sentry ignores whoever carries it).
+function void ZN_PosLine (int p)
+{
+	if (!PlayerInGame(p) || PlayerIsSpectator(p))
+		return;   // PlayerIsSpectator is 2 for a player who died in the round
+	if (!SetActivatorToPlayer(p))
+		return;
+	if (GetActorProperty(0, APROP_Health) <= 0)
+		return;
+	int x = GetActorX(0);
+	int y = GetActorY(0);
+	int at = ZN_Where(x, y);
+	str zone = "-1";
+	if (at >= 0)
+		zone = zn_id[at];
+	str team = "hiders";
+	if (PlayerTeam() == ZN_TEAM_SEEKERS)
+		team = "seekers";
+	Log(s:"HNSPOS v=1 map=", n:PRINTNAME_LEVEL, s:" round=", d:zn_g[ZN_G_ROUND], s:" t=", d:(Timer() - zn_t0) / 35,
+		s:" p=", d:p, s:" bot=", d:PlayerIsBot(p), s:" team=", s:team, s:" class=", s:GetActorClass(0),
+		s:" zone=", s:zone, s:" x=", d:x >> 16, s:" y=", d:y >> 16, s:" z=", d:GetActorZ(0) >> 16,
+		s:" vanished=", d:CheckInventory("isVanished") > 0);
+}
+
+// The position samples: every hns_zone_pos seconds one line per living player, the players spread
+// over the tics of the interval (player p in tic p x interval / 64 of it), so that no tic carries
+// more than its share. The cvar is read at the start of every interval; 0 (or a gameplay pk3
+// without the cvar) is off.
+script "ZN_Pos" OPEN
+{
+	while (!zn_ready)
+		Delay(1);
+	if (!zn_round)
+		terminate;
+	int k = 0;
+	int period = 0;
+	while (!zn_ended)
+	{
+		if (k == 0)
+		{
+			int secs = GetCVar("hns_zone_pos");
+			if (secs < 1)
+			{
+				Delay(35);
+				continue;
+			}
+			if (secs > ZN_MAX_POS_SECS)
+				secs = ZN_MAX_POS_SECS;
+			period = secs * 35;
+		}
+		int last = ((k + 1) * ZN_MAXPLAYERS + period - 1) / period;
+		for (int p = (k * ZN_MAXPLAYERS + period - 1) / period; p < last; p++)
+			ZN_PosLine(p);
+		SetActivator(0, AAPTR_NULL);
+		k++;
+		if (k >= period)
+			k = 0;
+		Delay(1);
+	}
+}
+
+// The zone a player stands in, as a small line at the top middle of that player's own screen, under the
+// ability bar (ZN_Y_ZONE). It runs on each client
+// for its own player (the table is in the client's copy of the map), so the server does no work for
+// it and nothing is sent. Drawn again every ZN_HUD_TICS: a round start clears every HUD message.
+// With hns_zone_log on, every change is written to that client's own console ("ZONES hud <place>").
+script "ZN_Hud" OPEN CLIENTSIDE
+{
+	int last = ZN_ABSENT;
+	while (true)
+	{
+		int at = ZN_NOWHERE;
+		if (SetActivatorToPlayer(ConsolePlayerNumber()))
+			at = ZN_Where(GetActorX(0), GetActorY(0));
+		SetActivator(0, AAPTR_NULL);
+		if (at != last)
+		{
+			last = at;
+			if (GetCVar("hns_zone_log"))
+				Log(s:"ZONES hud ", s:ZN_PlaceId(at));
+		}
+		SetFont("SMALLFONT");
+		if (at >= 0)
+			HudMessage(s:zn_colour[at], s:zn_name[at]; HUDMSG_PLAIN, ZN_MSG_ZONE, CR_WHITE, 1.5, ZN_Y_ZONE, 1.0);
+		else if (at <= ZN_PEN)
+			HudMessage(s:zn_colour[ZN_PEN - at], s:zn_pen_name[ZN_PEN - at]; HUDMSG_PLAIN, ZN_MSG_ZONE, CR_WHITE, 1.5, ZN_Y_ZONE, 1.0);
+		else
+			HudMessage(s:""; HUDMSG_PLAIN, ZN_MSG_ZONE, CR_WHITE, 1.5, ZN_Y_ZONE, 1.0);
+		Delay(ZN_HUD_TICS);
+	}
+}
+
+// ---- test hooks. None is NET: a client on a server cannot start them; the server console (or an
+// offline game) can, with "pukename <script> <args>". docs/maps/zones.md lists them.
+#define ZN_TEST_TID       990   // + 0, 1: the two spots of a sight test
+#define ZN_TEST_EYE       40
+#define ZN_TEST_FLOOR     -32768   // a test point's height: the floor there
+
+// A test place (1 to ZN_SIGHTS, the table's `sights` in order: the borders', then the pens') is two
+// points, one on each side of a gate or a pen door. side 0: the border's first zone, inside the pen.
+function int ZN_TestX (int place, int side)
+{
+	if (side)
+		return zn_t_bx[place];
+	return zn_t_ax[place];
+}
+
+function int ZN_TestY (int place, int side)
+{
+	if (side)
+		return zn_t_by[place];
+	return zn_t_ay[place];
+}
+
+function int ZN_TestZ (int place, int side)
+{
+	if (side)
+		return zn_t_bz[place];
+	return zn_t_az[place];
+}
+
+// 1 when a spot on one side of the place sees a spot on the other.
+function int ZN_TestSees (int place)
+{
+	for (int side = 0; side < 2; side++)
+	{
+		int tid = ZN_TEST_TID + side;
+		int z = ZN_TestZ(place, side);
+		SpawnForced("MapSpot", ZN_TestX(place, side) << 16, ZN_TestY(place, side) << 16, 0, tid, 0);
+		if (z == ZN_TEST_FLOOR)
+			z = GetActorFloorZ(tid) >> 16;
+		SetActorPosition(tid, GetActorX(tid), GetActorY(tid), (z + ZN_TEST_EYE) << 16, 0);
+	}
+	int sees = CheckSight(ZN_TEST_TID, ZN_TEST_TID + 1, 0);
+	Thing_Remove(ZN_TEST_TID);
+	Thing_Remove(ZN_TEST_TID + 1);
+	return sees;
+}
+
+// 1 when the place's gate or pen door is open by the round's layout.
+function int ZN_TestWant (int place)
+{
+	int owner = zn_t_owner[place];
+	if (owner >= 0)
+		return ZN_IsOpen(zn_b_a[owner]) && ZN_IsOpen(zn_b_b[owner]);
+	if (zn_home < 0)
+		return 1;
+	return zn_released && -1 - owner == zn_home;
+}
+
+// "pukename ZN_Test <home> <players> <seekers>": lays the map out as a round with that home (1 = the
+// table's first zone), player count and seeker count, at once and with no hold (home 0: the next
+// home of the cycle; players 0, seekers 0: the real counts).
+script "ZN_Test" (int home, int players, int seekers)
+{
+	ZN_CountSpots();
+	ZN_InitGlobals();
+	if (home < 1 || home > ZN_ZONES)
+		home = ZN_PickHome() + 1;
+	ZN_Begin(home - 1, players, 1, seekers);
+	ZN_LogPlayers();
+	if (players <= 0)
+		players = zn_hiders0 + zn_seekers0;
+	if (seekers <= 0)
+		seekers = zn_seekers0;
+	if (seekers > players)
+		seekers = players;
+	ZN_Announce(players, seekers);
+}
+
+// "pukename ZN_TestLog": every player's place and whether it is allowed, then every test place:
+// whether it can be seen through (seen), whether its gate or door is open by the layout (want), and
+// how many differ (bad).
+script "ZN_TestLog" (void)
+{
+	ZN_LogPlayers();
+	str seen = "";
+	str want = "";
+	int bad = 0;
+	for (int place = 0; place < ZN_SIGHTS; place++)
+	{
+		int sees = ZN_TestSees(place);
+		int wanted = ZN_TestWant(place);
+		if (sees != wanted)
+			bad++;
+		seen = StrParam(s:seen, d:sees);
+		want = StrParam(s:want, d:wanted);
+	}
+	Log(s:"ZONES sight seen ", s:seen, s:" want ", s:want, s:" bad ", d:bad, s:" open ", s:ZN_OpenIds());
+}
+
+// "pukename ZN_TestGoto <player> <place> <side>": stands the player on one side of a test place
+// (1 to ZN_SIGHTS), facing the other side, to walk at the gate or door.
+script "ZN_TestGoto" (int player, int place, int side)
+{
+	place--;
+	if (place < 0 || place >= ZN_SIGHTS || !SetActivatorToPlayer(player))
+	{
+		Log(s:"ZONES goto: no player ", d:player, s:" or no place ", d:place + 1);
+		terminate;
+	}
+	side = !!side;
+	int x = ZN_TestX(place, side) << 16;
+	int y = ZN_TestY(place, side) << 16;
+	// On the floor there: a sight point's own z is for the sight test's MapSpot, not for a player.
+	SpawnForced("MapSpot", x, y, 0, ZN_TEST_TID, 0);
+	int z = GetActorFloorZ(ZN_TEST_TID);
+	Thing_Remove(ZN_TEST_TID);
+	int moved = SetActorPosition(0, x, y, z, 0);
+	SetActorVelocity(0, 0, 0, 0, 0, 0);
+	SetActorAngle(0, VectorAngle(ZN_TestX(place, 1 - side) - ZN_TestX(place, side),
+		ZN_TestY(place, 1 - side) - ZN_TestY(place, side)));
+	Log(s:"ZONES goto player ", d:player, s:" place ", d:place + 1, s:" side ", d:side, s:" at ",
+		d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16, s:" moved ", d:moved);
+}
+
+// "pukename ZN_TestAt <player> <x> <y> <z>": stands the player anywhere (to look at a room).
+script "ZN_TestAt" (int player, int x, int y, int z)
+{
+	if (!SetActivatorToPlayer(player))
+		terminate;
+	int moved = SetActorPosition(0, x << 16, y << 16, z << 16, 0);
+	SetActorVelocity(0, 0, 0, 0, 0, 0);
+	Log(s:"ZONES at player ", d:player, s:" ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ",
+		d:GetActorZ(0) >> 16, s:" moved ", d:moved);
+}
+
+// "pukename ZN_TestKill <team>": kills every living player of a team (0 hiders, 1 seekers), to end
+// a round at will: with the hiders dead the seekers win.
+script "ZN_TestKill" (int team)
+{
+	int n = 0;
+	for (int p = 0; p < ZN_MAXPLAYERS; p++)
+	{
+		if (!PlayerInGame(p) || PlayerIsSpectator(p) || !SetActivatorToPlayer(p))
+			continue;
+		if (PlayerTeam() != team || GetActorProperty(0, APROP_Health) <= 0)
+			continue;
+		DamageThing(1000000);
+		n++;
+	}
+	SetActivator(0, AAPTR_NULL);
+	Log(s:"ZONES kill team ", d:team, s:": ", d:n, s:" players");
+}
+
+// "pukename ZN_TestFace <degrees>" in a client's own console: turns that player's view (0 east,
+// 90 north). Client side, because online a player's facing is the client's to set (NET lets the
+// client start it; it only turns that client's own view).
+script "ZN_TestFace" (int degrees) NET CLIENTSIDE
+{
+	SetActorAngle(0, (degrees << 16) / 360);
+}
+
+// "pukename ZN_TestCost <what> <times> <pad> <players>": runs a piece of the round start <times>
+// times and then an empty loop <pad> times, in one script run, and logs when it got through.
+// what 1: every player's place (ZN_ReadPlayers); 2: a whole layout of the round's home for <players>
+// that places every player again, seekers held (the most a layout can cost); 3: that layout and
+// the log of every player, as "ZN_Round" runs them with hns_zone_log on.
+// What it cost: "acsprofile max" in the server console afterwards (the engine's own count of
+// instructions per script run; the limit is 2 000 000, p_acs.cpp "Runaway"). Without the profiler:
+// with the largest pad that still gets through alone (what 0, P0) and after one run of the piece
+// (P1), the piece costs 2 000 000 x (1 - P1 / P0). A run the engine ends leaves the round laid out
+// in part.
+script "ZN_TestCost" (int what, int times, int pad, int players)
+{
+	int n;
+	int home = zn_home;
+	if (home < 0)
+		home = zn_g[ZN_G_BAG];
+	ZN_CountSpots();
+	zn_round = 1;
+	zn_force = what >= 2;
+	for (n = 0; n < times; n++)
+	{
+		if (what == 1)
+			ZN_ReadPlayers();
+		else if (what >= 2)
+			ZN_Layout(home, players, 0, 0);
+		if (what == 3)
+			ZN_LogPlayers();
+	}
+	zn_force = 0;
+	for (n = 0; n < pad; n++)
+	{
+	}
+	zn_ready = 1;
+	SetActivator(0, AAPTR_NULL);
+	Log(s:"ZONES cost what ", d:what, s:" times ", d:times, s:" pad ", d:pad, s:" done");
+}

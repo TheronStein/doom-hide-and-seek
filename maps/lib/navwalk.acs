@@ -1,0 +1,2801 @@
+// maps/lib/navwalk.acs
+// System: chaoscore-hns
+// Bot navigation, game side: the walker that steers a puppet bot cell to cell by a map's generated navigation data (included by every NV<map> library that tools/nav-build.py writes).
+//
+// The including library defines the data (NV_X0, NV_Y0, NV_W, NV_H, NV_CELLS, NV_REGIONS, NV_SLOTS, NV_FP and the
+// nv* arrays: see the comments above each in the generated file) and calls nv_call() from its one script
+// "NV_T_<library>". Every op runs with the bot's body as activator (the puppet's BP_Think forwards it).
+//
+//   op 0  probe: 1 when this library's data is the running map's (lump name and fingerprint floor heights)
+//   op 1  think: turn the body, return the keys to hold this tic (the puppet's key bits, poc/bots/mkpuppet.py).
+//         Called every tic for every living bot, walking or not: a bot that is not walking is braked to a stand
+//         and kept as a body the walkers go round
+//   op 2  go (player, goal cell): start walking; 0 when no route leads there
+//   op 3  pick (player): a random destination reachable from where the player stands, -1 if none found
+//   op 4  state (player): 0 idle, 1 walking, 2 arrived, 3 failed
+//   op 5  count (player, which): 0 stuck events, 1 recoveries, 2 falls, 3 tics of the last walk, 4 times given way
+//         to another bot, 5 walks back from ground the data does not cover
+//   op 6  cell (player): the cell the walker last placed the player in
+//   op 7  point (cell, which): 0 x, 1 y, 2 z of a cell's standing point, map units
+//   op 8  cells: NV_CELLS
+//   op 9  stop (player)
+//   op 10 reach (cell, cell): 1 when a way leads from the first to the second now (shut gates and pen doors
+//         are left out; without gates: when the route table has a way)
+//   op 11 locate (x, y, z in map units): the cell of a body standing there, -1 when the data has none
+//
+// No route search runs here: the next step is two table lookups (nv_dir).
+
+#define NW_MAXP 64
+// keys (poc/bots/mkpuppet.py): bits 0-6 forward speed, 7 back, 8-14 strafe speed, 15 left, 16 jump, 17 crouch, 18 use
+#define NW_K_BACK  0x80
+#define NW_K_LEFT  0x8000
+#define NW_K_JUMP  0x10000
+#define NW_K_CROUCH 0x20000
+// nvStorey above the storey bits (tools/nav-build.py): bit 16 + direction, that link is walked crouched; bit 24, the cell
+// has room for a crouched body only; bit 25, that crouched way fits a radius-16 body only (not the Berserker's 24); bit 26,
+// bits 16 + direction mark links that fit a standing radius-16 body only (a narrow doorway), walked standing
+#define NW_S_CROUCH 0x1000000
+#define NW_S_SMALL  0x2000000
+#define NW_S_NARROW 0x4000000
+#define NW_S_BRINK  0x8000000   // the cell's point is on the edge of a deep drop (tools/nav-build.py BRINK_ROOM): a ledge
+#define NW_K_USE   0x40000
+
+// move kinds (tools/nav_map.py K_*)
+#define NW_WALK 1
+#define NW_STEP 2
+#define NW_DROP 3
+#define NW_JUMP 4
+#define NW_DOOR 5
+#define NW_LIFT 6
+#define NW_SWIM 7
+#define NW_GATE 8
+#define NW_AVOID 9
+// cell flags
+#define NW_F_WATER 1
+#define NW_F_LIFT 4
+#define NW_F_DAMAGE 8
+#define NW_F_AVOID 16
+
+#define NW_ARRIVE 40.0       // at the goal cell and this near its point: arrived
+#define NW_AHEAD 56.0        // this near the next cell: aim one cell further (no stop-and-turn at each cell)
+#define NW_TURN_MAX 0.03     // most the view turns in a tic (10.8 degrees): a person's quick turn, not a snap
+#define NW_TURN_EASE 0.35    // share of the remaining turn done in a tic (eases into the heading)
+#define NW_STUCK_TICS 18
+#define NW_STUCK_DIST 12.0
+#define NW_USE_OPEN_RUN 3    // stuck checks with no step done on a link whose door reads open after which use is tried all the same
+#define NW_BODY_STALL 2      // stuck checks with no step done, held up by a body each time, after which one of the two gives way
+#define NW_SPLIT_OFF 32.0   // a body stuck this far from its cell's point is looked at for a column split by a line (nw_split)
+#define NW_CUT_DZ 4         // cut off (nw_cut_count): feet more than this over the cell the body is counted in
+#define NW_CUT_N 7          // ... stuck checks counted at one place and height before the body is marked cut off (about 5 s)
+#define NW_CUT_GAP 140      // ... tics between two counted checks before the count starts again
+#define NW_CUT_NEAR 96.0    // ... the count and the mark hold within this of the place they were made
+#define NW_GIVEUP 10         // stuck checks in a row before the destination is given up
+#define NW_TIMEOUT 4200      // tics for one destination (2 minutes)
+#define NW_JITTER 6          // each walk keeps a line of its own, up to this far (units) beside the route line
+#define NW_WAIT_MAX 30       // tics a bot gives way before it goes on anyway
+#define NW_GATE_WAIT 175     // tics a bot waits at a shut gate before it gives the destination up
+#define NW_LOOK 40           // the aim point lies this far (units) ahead of the body along the route line
+#define NW_LOOK_EDGE 24      // on a ledge and before a link that is not plain ground
+#define NW_SIDE_KEY 80       // strafe key (a player's strafe run is 4/5 of the forward run, p_user.cpp TweakSpeeds)
+#define NW_PASS 40           // units between two bodies' middles when they pass each other (both step aside)
+#define NW_ROUND 40          // units to the side of a standing body to go round it
+#define NW_NEAR 320          // other bodies are looked for this far ahead (units), in the route's next four cells
+#define NW_TOUCH 54          // a body this near ahead (units, centre to centre) that the bot cannot pass blocks it
+#define NW_CRUMBS 12         // places kept to walk back by (where the bot came into its last cells)
+#define NW_CRUMB_N 768       // NW_MAXP * NW_CRUMBS
+#define NW_SHUFFLE 26        // tics two bots that meet head-on both step to the right before one of them backs off
+#define NW_STALE 12          // a body's place older than this (tics) is not trusted (dead, gone)
+#define NW_YIELD_HOLD 140    // most tics standing aside for another bot
+#define NW_CANT 175          // tics a bot that found no room to give way is excused from giving way
+#define NW_V_LEDGE 5.0       // speed (units a tic) at which a turn beside a drop is come to (a run is 16.7)
+#define NW_V_SETTLE 1.5      // |vx| + |vy| under which a goal beside a drop is arrived at (elsewhere 6.0)
+#define NW_AT_SETTLE 6.0     // ... and this near its point (elsewhere NW_ARRIVE)
+#define NW_KNOT 60           // tics blocked before a bot in a knot starts to work itself free
+#define NW_BLOCK_FAIL 210    // tics blocked by another body before the destination is given up ("blocked")
+#define NW_OFF_TICS 30       // tics on ground the data does not cover before the bot walks back the way it came
+#define NW_USE_GAP 105       // tics between two presses of use at the same door, whoever presses
+#define NW_USE_NEAR 256.0    // two presses this near each other are at the same door
+#define NW_DOOR_DOUBT 35     // tics held up before a door that reads open after which the bot tries use all the same
+#define NW_DOOR_WAIT 105     // tics held up at a door link that count as waiting on purpose (not stuck)
+#define NW_ODD_LINE 24       // units off the step's line within which a third column's cell is not taken (nw_think)
+#define NW_AT_NEXT 8         // units (each axis) from the next cell's point, at its height, within which the body is in it
+#define NW_LIFT_WAIT 350    // the same at a lift link (a lift comes from far, or another bot rides it first)
+#define NW_TELE_SHORT 160.0 // a teleporter one step ahead is waited for this far from the step's cell when its way out is taken
+
+int nvOcc[NV_CELLS];          // cell -> the first body (player + 1) standing in it; the others by nwOccNext
+int nwMode[NW_MAXP];
+int nwGoal[NW_MAXP];
+int nwCell[NW_MAXP];
+int nwNext[NW_MAXP];
+int nwT0[NW_MAXP];
+int nwTics[NW_MAXP];
+int nwLastX[NW_MAXP];
+int nwLastY[NW_MAXP];
+int nwStuckRun[NW_MAXP];
+int nwStuckN[NW_MAXP];
+int nwRecoverN[NW_MAXP];
+int nwFallN[NW_MAXP];
+int nwRecent[NW_MAXP];       // tics left of walking back to the middle of the own cell (recovery)
+int nwSide[NW_MAXP];         // tics left of a sidestep
+int nwSideKey[NW_MAXP];
+int nwUseT[NW_MAXP];
+int nwSlow[NW_MAXP];         // tics in a row with almost no speed
+int nwWait[NW_MAXP];         // tics given way, or waited at a gate or on a lift
+int nwJx[NW_MAXP];
+int nwJy[NW_MAXP];
+int nwCol[NW_MAXP];          // column and feet height the cell was last found for (no search while they hold)
+int nwColZ[NW_MAXP];
+int nwFresh[NW_MAXP];        // 1: work the next step out again even in the same cell
+int nwDir[NW_MAXP];          // the step out of the current cell: direction, neighbour, kind, the cell after
+int nwK1[NW_MAXP];
+int nwN2[NW_MAXP];
+int nwEdge[NW_MAXP];
+int nwOff[NW_MAXP];          // 1: standing where the data has no cell (a nook, a door recess): walk back out
+int nwOnX[NW_MAXP];          // the last spot the bot stood on a cell of its own
+int nwOnY[NW_MAXP];         // 1: the current cell has a drop beside it (a ledge)
+int nwIn[NW_MAXP];           // cell + 1 whose list of bodies (nvOcc, nwOccNext) the player is in, 0 = none
+int nwOccNext[NW_MAXP];      // the next body + 1 in the same cell
+int nwPX[NW_MAXP];           // where each body was last seen (bots: every tic; human players: nw_track), its speed,
+int nwPY[NW_MAXP];           // the tic, and for a walking bot the direction it wants to go (unit vector, 0 = standing)
+int nwPZ[NW_MAXP];
+int nwVX[NW_MAXP];
+int nwVY[NW_MAXP];
+int nwPT[NW_MAXP];
+int nwUX[NW_MAXP];
+int nwUY[NW_MAXP];
+int nwAccF[NW_MAXP];         // the keys are pressed fully or not at all (nw_keys): what is still owed, forward and sideways
+int nwAccS[NW_MAXP];
+int nwLat[NW_MAXP];          // units the bot walks to the right of the route line now (to pass a body)
+int nwRoundS[NW_MAXP];       // 1: round a standing body by its other side
+int nwPast[NW_MAXP];         // 1: the body has been at its cell's point (0: the way there is route still to walk)
+int nwEX[NW_MAXP];           // the way the body came into its cell: from the cell before to this one (units; 0, 0: not known)
+int nwEY[NW_MAXP];
+int nwCX[NW_MAXP];           // this cell's point and the route line's piece from it to the next cell's (units), worked out once per cell
+int nwCY[NW_MAXP];
+int nwSX[NW_MAXP];
+int nwSY[NW_MAXP];
+int nwRX[NW_MAXP];           // that piece's direction (unit vector; 0, 0 when the next cell is this one)
+int nwRY[NW_MAXP];
+int nwKindC[NW_MAXP];        // not 0: this cell's step needs the link kinds' block (a link that is not plain ground, a flag on either cell)
+int nwCare[NW_MAXP];         // not 0: that step is taken with care (a ledge, or a link that is not plain ground)
+int nwTurn2[NW_MAXP];        // the view's turn of the tic after this one, when that tic only repeats the push (eased on from tic to tic)
+int nwPlainC[NW_MAXP];       // 1: this cell's step is plain ground: no ledge, lift or water, not the last step
+int nwCoast[NW_MAXP];        // how many tics after this one repeat its push (a plain stretch: 1, a straight one: 3)
+int nwDt[NW_MAXP];           // tics since the last steering (1 or 2)
+int nwFX[NW_MAXP];           // this tic's push (a vector in the map)
+int nwFY[NW_MAXP];
+int nwForceC[NW_MAXP];       // a cell where the bot takes the link nwForceD instead of the tables' (their drop there did not let it down); -1: none
+int nwForceD[NW_MAXP];
+int nwBadN[NW_MAXP];         // drops of this walk that did not let the body down
+int nwVlim[NW_MAXP];         // most speed (units a tic) at which the next cell's point is come to (0: any)
+int nwRoundC[NW_MAXP];       // the cell from which a standing body was last gone round, and how often in a row
+int nwRoundK[NW_MAXP];
+int nwAsk[NW_MAXP];          // a walking bot (its number + 1) that this bot, standing idle, is in the way of
+int nwWay[NW_MAXP];          // not 0: the bot is walking out of another's way; the state its last own walk ended in, + 1
+int nwNCol[NW_MAXP];         // the column of the next cell
+int nwD2C[NW_MAXP];          // the cell the tables were last asked for ahead of time (-1: none), and their answer
+int nwD2[NW_MAXP];
+int nwNoScan[NW_MAXP];       // 1: no look for bodies at the next steering
+int nwLastT[NW_MAXP];        // tic of the last stuck check
+int nwSegL[NW_MAXP];         // length (units) of the route line's piece from this cell to the next, and of the one after
+int nwSeg2L[NW_MAXP];
+int nwN3[NW_MAXP];           // the two cells straight on after the look-ahead cell (-1: none), for seeing bodies come
+int nwN4[NW_MAXP];
+int nwNarrow[NW_MAXP];       // cells walked since the last one with a cell beside the route (how deep in a passage)
+int nwStall[NW_MAXP];        // stuck events since the bot last came into the route's next cell (NW_GIVEUP: given up)
+int nwOdd[NW_MAXP];          // tics the body has stood in a cell that is neither its cell nor the route's next one
+int nwAct[NW_MAXP];          // 0 on the route, 1 walking back by its crumbs, 2 going to the cell nwVia beside the route
+int nwActT[NW_MAXP];         // the tic nwAct was set
+int nwVia[NW_MAXP];
+int nwBackN[NW_MAXP];        // crumbs still to walk back
+int nwYield[NW_MAXP];        // the player + 1 this bot is giving way to
+int nwCant[NW_MAXP];         // the tic it last found no room to give way
+int nwBlock[NW_MAXP];        // tics another body has blocked it
+int nwOffT[NW_MAXP];         // tics in a row on ground without data
+int nwOffTry[NW_MAXP];       // cells tried to get back onto the data
+int nwYieldN[NW_MAXP];       // counts: times given way, walks back from ground without data
+int nwOffN[NW_MAXP];
+int nwCrX[NW_CRUMB_N];       // the crumbs of player p: NW_CRUMBS places from p * NW_CRUMBS, a ring
+int nwCrY[NW_CRUMB_N];
+int nwCrH[NW_MAXP];          // where the next crumb goes, and how many there are
+int nwCrN[NW_MAXP];
+int nwUseX[8];               // the last presses of use at doors and lifts: place and tic (nw_use_ok)
+int nwUseY[8];
+int nwUseAt[8];
+int nwUseH;
+int nwTrackT;                // nw_track: the tic it last ran, the next player slot to look at
+int nwTrackP;
+int nwBd;                    // set by nw_front: the body's distance ahead and its place right of the way (units)
+int nwBl;
+int nwStr[NW_MAXP];          // 1: the way goes straight on at the next cell, over ground links and past no ledge
+int nvDX[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
+int nvDY[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+
+function int nw_abs (int v) { if (v < 0) return -v; return v; }
+
+function int nv_cx (int c) { return ((nvXY[c] >> 16) & 0xFFFF) + NV_X0; }
+function int nv_cy (int c) { return (nvXY[c] & 0xFFFF) + NV_Y0; }
+function int nv_region (int c) { return nvMeta[c] & 0xFFF; }
+function int nv_local (int c) { return (nvMeta[c] >> 12) & 63; }
+function int nv_flags (int c) { return (nvMeta[c] >> 18) & 63; }
+function int nv_tag (int c) { return nvMvTag[(nvMeta[c] >> 24) & 255]; }
+function int nv_kind (int c, int d) { return (nvLink[c] >> (d * 4)) & 15; }
+
+// The cell a body at (x, y, z) (fixed point) stands in: in its column the highest cell not above its feet + 16.
+// the highest cell of a column at or below feet height zf (or up to 24 above it when none is below)
+function int nv_column (int gx, int gy, int zf)
+{
+	if (gx < 0 || gy < 0 || gx >= NV_W || gy >= NV_H) return -1;
+	int c = nvCol[gx + gy * NV_W] - 1;
+	int best = -1;
+	while (c >= 0)
+	{
+		if (nvZ[c] <= zf) best = c;
+		else { if (best < 0 && nvZ[c] <= zf + 24) best = c; break; }   // never a cell far above the feet
+		c = nvNext[c] - 1;
+	}
+	return best;
+}
+
+// The neighbour of cell c in direction d (0 east, counter-clockwise), or -1.
+function int nv_nbr (int c, int d)
+{
+	int gx = ((nvXY[c] >> 16) & 0xFFFF) / 64 + nvDX[d];
+	int gy = (nvXY[c] & 0xFFFF) / 64 + nvDY[d];
+	if (gx < 0 || gy < 0 || gx >= NV_W || gy >= NV_H) return -1;
+	int n = nvCol[gx + gy * NV_W] - 1;
+	int k = (nvStorey[c] >> (d * 2)) & 3;
+	while (k > 0 && n >= 0) { n = nvNext[n] - 1; k--; }
+	return n;
+}
+
+// Next region from region r toward region t (65535 = none).
+function int nv_route (int r, int t)
+{
+	int i = r * NV_REGIONS + t;
+	int v = nvRoute[i >> 1];
+	if (i & 1) return (v >> 16) & 0xFFFF;
+	return v & 0xFFFF;
+}
+
+// ---- gates: routes that leave out shut gates -------------------------------------------------------------------
+// A map with script gates (NV_GATES > 0: HNSQUAD's gates, a zone map's gates and pen doors) has, besides the fixed
+// route table, the region graph itself behind the link records in nvX: NV_GIN0, NV_GIN, NV_GCOST (the edges into each region, with the gate each
+// depends on and its cost) and NV_GNBR (the gate of each edge out). The next region toward a goal is worked out here over the edges
+// whose gate is open now: once per bot and goal region, and again when a gate has moved. No gate lies inside a
+// region, so the steps within one are the fixed tables'.
+#define NG_EVERY 1            // tics between two looks at the gates (a look is two heights a gate; the seekers' own test of a gate is the same and read every tic)
+#define NG_GAP 64.0         // a gate is open when its ceiling is this far above its floor (as nw_think's wait)
+
+// acc allows a library 128 map variables and the walker's own arrays take most of them: this section's and the links
+// section's state is one array, nxS, read by the offsets NX_*. A player's values: nxS[NX_<what> + player].
+#define NX_GOAL 0            // gates: the region the rows of a player (NX_HOP) lead to, + 1
+#define NX_VER 64            // the version of the gates (NX_VERSION) they were worked out at
+#define NX_SRC 128           // the source region of a player's NX_SEEN, + 1
+#define NX_SRCVER 192
+#define NX_WALKVER 256       // the version of the gates of the step the walking bot is on
+#define NX_REC 320           // links: record of the link the bot is taking + 1 (worked out with the step), 0 none
+#define NX_VIA 384           // record of the switch the bot is on its way to + 1, 0 none
+#define NX_VIAC 448          // the link that switch is for: from cell, to cell
+#define NX_VIAN 512
+#define NX_PRESST 576        // tic of the bot's last use of a switch
+#define NX_PRESSN 640        // uses on this walk
+#define NX_AT 704            // tics spent at the switch (from reaching its stand cell)
+#define NX_GOT 768           // tic the bot set out for the switch
+#define NX_AIM 832           // 1 once the bot reached the stand point: from then on it only turns and presses
+#define NX_RIDE 896          // record + 1 of the lift the bot called and rides (the link is NX_VIAC -> NX_VIAN)
+#define NX_KEYS 960          // the keys of a tic the links section steers itself
+#define NX_TELE 1024         // record + 1 of the teleport line the bot is walking into
+#define NX_TELEC 1088        // the cell it does so from
+#define NX_TELET 1152        // the tic it set out
+#define NX_TELEX 1216        // where it was the tic before (a leap of more than NL_LEAP is the teleport)
+#define NX_TELEY 1280
+#define NX_TELEGO 1344       // the last tic the bot pushed across its teleport line
+#define NX_CROUCH 1408       // the crouch key (NW_K_CROUCH) the step the bot is on needs, else 0
+#define NX_WIDE 1472         // 1: the player's body is wider than radius 16 (the Berserker): routed over the links he fits (nw_wide)
+#define NX_BQ 1536           // nw_dir_wide's search: its queue of cells (NW_BFS_N)
+#define NX_BF 1664           // + this region's cells' local index (the next region's: + 64): first step + 1 toward it, 0 not reached
+#define NX_STX 1792         // where the player was last stuck with no body near (nw_think: the same spot again is an obstacle
+#define NX_STY 1856         // the bot does not know, gone round wider)
+#define NX_NARROWT 1920     // the tic of the player's last NVNARROW line (one a second)
+#define NX_WBAD 1984        // a wide body: the link it was stuck on twice at one spot, cell * 8 + direction + 1 (nw_fit leaves it out)
+#define NX_LWAIT 2048       // tics the bot has waited off a lift at this cell (nl_lift_busy, liftq): NL_WAIT_MAX ends the walk
+#define NX_STRAND 2112      // bit 0: a stranded wide body walks this walk as a narrow one (nw_go); bits 1-3: his walks refused in a row
+                            // from one cell, bits 4-: that cell + 1
+#define NX_SPLITC 2176      // a cell whose column a line splits, + 1: the body stands across the line from its point (nw_split)
+#define NX_SPLITN 2240      // the cell on the body's side of that line, + 1: used in place of NX_SPLITC while it stands there
+#define NX_VERSION 2304      // gates: counts every change of a gate
+#define NX_POLLT 2305        // the tic the gates were last looked at, + 1 (0: never)
+#define NX_FOR 2306          // the player + 1 whose rows ng_route uses (0: the calling bot's)
+#define NX_SHUT 2307         // how many gates are shut (0: the fixed route table holds)
+#define NX_OPEN 2308         // + gate: 1 open (gate 0: none)
+#define NX_DIST (2309 + NV_GATES)                           // + region: ng_plan's work (distance, queue, in the queue)
+#define NX_Q (2309 + NV_GATES + NV_RQ)
+#define NX_INQ (2309 + NV_GATES + NV_RQ * 2)
+#define NX_HOP (2309 + NV_GATES + NV_RQ * 3)                // + player * NV_REGIONS + region: next region toward the player's goal region
+#define NX_SEEN (2309 + NV_GATES + NV_RQ * 3 + NV_HOPS)     // + player * NV_REGIONS + region: 1 when the player's source region reaches it now
+#define NX_TELE0 (2309 + NV_GATES + NV_RQ * 3 + NV_HOPS * 2)  // + player: the tic of its first NVTELE go at this teleporter (0: none)
+#define NX_CUTP (2309 + NV_GATES + NV_RQ * 3 + NV_HOPS * 2 + 64)   // + player: cut off (nw_cut): where the body was counted, packed as nvXY ((x - NV_X0) << 16 | y - NV_Y0), 0 none
+#define NX_CUTZ (2309 + NV_GATES + NV_RQ * 3 + NV_HOPS * 2 + 128)  // + player: its floor height + 0x8000, and in bits 16-: the stuck checks counted there (NW_CUT_N: marked)
+#define NX_CUTT (2309 + NV_GATES + NV_RQ * 3 + NV_HOPS * 2 + 192)  // + player: the tic of the last check counted
+#define NX_END (2309 + NV_GATES + NV_RQ * 3 + NV_HOPS * 2 + 256)
+// The region graph is in the data (NV_HOPS > 1) on a map with gates, or with region edges only a radius-16 body takes
+// (tools/nav-build.py G_NARROW): an edge's gate word, in NV_GNBR and in bits 16-31 of NV_GIN, is its gate | NG_NARROW.
+#define NG_GRAPH (NV_HOPS > 1)
+#define NG_NARROW 0x4000
+#define NG_GATE 0x3FFF
+#define NG_WIDEKEY 0x10000   // NX_GOAL / NX_SRC of rows worked out for a wide body
+int nxS[NX_END];
+
+// ---- cut off. A body on ground over the cell it is counted in that does not get to that cell: DEATHROW's window sill
+// at (1320, 948, 385), 23 over cell 1022's floor (362) and behind the impassable line 77 from it, open only to the
+// drop to 82 on the other side. A Scouter that flew onto it was counted in 1022, walked at a link it could not take and
+// stood there to the end of the round (84 s, re2-deathrow-cf-2; 44 s in sr24-3). Height alone does not tell it from a
+// body on stairs or a slope inside its cell's square (bodies walking on stand up to 40 over their cell), so the walker
+// proves it: NW_CUT_N stuck checks at one place and floor height, over the cell and away from its point, with no
+// cell across a line on its side (nw_split). Marked, the player is off the data there (nv_locate -1, no walk starts)
+// and the seeker steers itself down (SEEKER.acs sk_off_tick); the mark goes when his floor or his place changes.
+function int nw_cut_at (int p, int x, int y)
+{
+	int v = nxS[NX_CUTP + p];
+	return VectorLength(x - ((((v >> 16) & 0xFFFF) + NV_X0) << 16), y - (((v & 0xFFFF) + NV_Y0) << 16)) <= NW_CUT_NEAR;
+}
+
+// 1 while player p (the activator) is marked cut off where he stands; the mark is dropped once he is elsewhere.
+function int nw_cut (int p)
+{
+	if (p < 0 || p >= NW_MAXP) return 0;
+	if (!nxS[NX_CUTP + p]) return 0;
+	if ((nxS[NX_CUTZ + p] >> 16) < NW_CUT_N) return 0;
+	if (nw_abs((GetActorFloorZ(0) >> 16) - ((nxS[NX_CUTZ + p] & 0xFFFF) - 0x8000)) <= 2) if (nw_cut_at(p, GetActorX(0), GetActorY(0))) return 1;
+	nxS[NX_CUTP + p] = 0; nxS[NX_CUTZ + p] = 0;
+	return 0;
+}
+
+// The cell the activator (a bot) stands in. Standing on ground that has no cell of its own (a surface the data
+// left out, such as the top of an unreached ledge), the cell of the column below would be wrong, often a
+// separate area far below: then a neighbouring column's cell at the feet' height, or -1 (the caller keeps the
+// cell it had).
+function int nv_locate (int x, int y, int z)
+{
+	// cut off where he stands (nw_cut): a point there is off the data for him (a point elsewhere, as the fight's line
+	// checks ask, is not)
+	int p = PlayerNumber();
+	if (nw_cut(p)) if (nw_cut_at(p, x, y)) if (nw_abs((z >> 16) - ((nxS[NX_CUTZ + p] & 0xFFFF) - 0x8000)) <= 24) return -1;
+	int gx = ((x >> 16) - NV_X0) / 64, gy = ((y >> 16) - NV_Y0) / 64;
+	int zf = (z >> 16) + 16;
+	int best = nv_column(gx, gy, zf);
+	if (best >= 0 && nvZ[best] >= zf - 56) return best;
+	if (z > GetActorFloorZ(0)) return best;                 // in the air: falling or jumping into that cell
+	for (int d = 0; d < 8; d++)
+	{
+		int n = nv_column(gx + nvDX[d], gy + nvDY[d], zf);
+		if (n >= 0 && nw_abs(nvZ[n] - (zf - 16)) <= 24) return n;
+	}
+	return -1;
+}
+
+// 1 when the gate or pen door of sector tag `tag` stands open. A gate's word (tools/nav-build.py gate_word) with a zone
+// table row (bit 15) says which plane moves (bit 16: the floor) and its open height (bits 17-31, + 16384): the gate is
+// open once that plane is there. A floor gate (TARNHILL's river grate) leaves a tall gap under a high ceiling while it
+// is shut, so the gap alone cannot tell. A gate without a row: open when the sector is NG_GAP high.
+function int ng_open (int tag)
+{
+	for (int g = 1; g <= NV_GATES; g++)
+	{
+		int w = nvX[NV_GTAG + g];
+		if ((w & 0x7FFF) != tag) continue;
+		if (!(w & 0x8000)) break;
+		int at = ((w >> 17) & 0x7FFF) - 16384;
+		// read at a point inside the gate (NV_GXY): a sloped plane read at (0, 0) is far off. DEATHROW's blown room walls
+		// (tags 59 / 60, a 46-unit gap while shut) read a 1637 gap (open while shut) and -286 (shut for good) there
+		int gx = 0, gy = 0, v = nvX[NV_GXY + g];
+		if (v) { gx = nl_px(v) >> 16; gy = nl_py(v) >> 16; }
+		if (w & 0x10000) return GetSectorFloorZ(tag, gx, gy) <= (at + 2) << 16;
+		return GetSectorCeilingZ(tag, gx, gy) >= (at - 2) << 16;
+	}
+	int hx = 0, hy = 0;
+	if (g <= NV_GATES) if (nvX[NV_GXY + g]) { hx = nl_px(nvX[NV_GXY + g]) >> 16; hy = nl_py(nvX[NV_GXY + g]) >> 16; }
+	return GetSectorCeilingZ(tag, hx, hy) - GetSectorFloorZ(tag, hx, hy) >= NG_GAP;
+}
+
+function void ng_poll (void)
+{
+	int t = Timer();
+	if (nxS[NX_POLLT]) { if (t + 1 - nxS[NX_POLLT] < NG_EVERY) return; }
+	nxS[NX_POLLT] = t + 1;
+	int shut = 0;
+	for (int g = 1; g <= NV_GATES; g++)
+	{
+		int up = ng_open(nvX[NV_GTAG + g] & 0x7FFF);
+		if (!up) shut++;
+		if (up != nxS[NX_OPEN + g]) { nxS[NX_OPEN + g] = up; nxS[NX_VERSION]++; }
+	}
+	nxS[NX_SHUT] = shut;
+}
+
+// The rows of player p: from every region the next one toward region t, by the cheapest way open now.
+function void ng_plan (int p, int t, int wide)
+{
+	int base = p * NV_REGIONS, i, head = 0, tail = 1;
+	for (i = 0; i < NV_REGIONS; i++) { nxS[NX_DIST + i] = 0x7FFFFFFF; nxS[NX_INQ + i] = 0; nxS[NX_HOP + base + i] = 0xFFFF; }
+	nxS[NX_DIST + t] = 0; nxS[NX_Q + 0] = t; nxS[NX_INQ + t] = 1;
+	while (head != tail)
+	{
+		int r = nxS[NX_Q + head];
+		head++; if (head > NV_REGIONS) head = 0;
+		nxS[NX_INQ + r] = 0;
+		int dr = nxS[NX_DIST + r];
+		for (i = nvX[NV_GIN0 + r]; i < nvX[NV_GIN0 + r + 1]; i++)
+		{
+			int a = nvX[NV_GIN + i] & 0xFFFF, g = (nvX[NV_GIN + i] >> 16) & NG_GATE;
+			if (g) { if (!nxS[NX_OPEN + g]) continue; }
+			if (wide) if ((nvX[NV_GIN + i] >> 16) & NG_NARROW) continue;     // no link of it fits him
+			int nd = dr + nvX[NV_GCOST + i];
+			if (nd >= nxS[NX_DIST + a]) continue;
+			nxS[NX_DIST + a] = nd; nxS[NX_HOP + base + a] = r;
+			if (!nxS[NX_INQ + a])
+			{
+				nxS[NX_INQ + a] = 1; nxS[NX_Q + tail] = a;
+				tail++; if (tail > NV_REGIONS) tail = 0;
+			}
+		}
+	}
+	nxS[NX_GOAL + p] = t + 1 + wide * NG_WIDEKEY; nxS[NX_VER + p] = nxS[NX_VERSION];
+}
+
+// The player whose way is asked about: NX_FOR's, else the calling bot.
+function int ng_who (void)
+{
+	int p = nxS[NX_FOR] - 1;                 // (asked about another bot's way: by that bot's rows)
+	if (p < 0) p = PlayerNumber();
+	if (p < 0 || p >= NW_MAXP) p = 0;
+	return p;
+}
+
+// Next region from region r toward region t for the calling bot (0xFFFF: none): the fixed table, or on a map
+// with gates the rows worked out for the gates as they stand. A wide body's rows leave out the edges he does not fit
+// (the fixed table, shared by every class, takes them: a Berserker sent through TARNHILL's door 2015 was refused his
+// walk 46 times in 48, 2026-12-10).
+function int ng_route (int r, int t)
+{
+	if (!NG_GRAPH) return nv_route(r, t);
+	int p = ng_who(), wide = nxS[NX_WIDE + p];
+	ng_poll();
+	if (!wide) if (!nxS[NX_SHUT]) return nv_route(r, t);        // every gate open: the fixed table was made for that
+	if (nxS[NX_GOAL + p] != t + 1 + wide * NG_WIDEKEY || nxS[NX_VER + p] != nxS[NX_VERSION]) ng_plan(p, t, wide);
+	return nxS[NX_HOP + p * NV_REGIONS + r];
+}
+
+// Does a way lead from region r to region t now, for the calling bot? (One flood per bot, source region and state
+// of the gates: asking about many targets from one place costs one flood.)
+function int ng_reach (int r, int t)
+{
+	if (r == t) return 1;
+	if (!NG_GRAPH) return nv_route(r, t) != 0xFFFF;
+	int p = PlayerNumber();
+	if (p < 0 || p >= NW_MAXP) p = 0;
+	int base = p * NV_REGIONS, i, wide = nxS[NX_WIDE + p];
+	ng_poll();
+	if (!wide) if (!nxS[NX_SHUT]) return nv_route(r, t) != 0xFFFF;
+	if (nxS[NX_SRC + p] != r + 1 + wide * NG_WIDEKEY || nxS[NX_SRCVER + p] != nxS[NX_VERSION])
+	{
+		int head = 0, tail = 1;
+		for (i = 0; i < NV_REGIONS; i++) nxS[NX_SEEN + base + i] = 0;
+		nxS[NX_SEEN + base + r] = 1; nxS[NX_Q + 0] = r;
+		while (head < tail)
+		{
+			int a = nxS[NX_Q + head++];
+			for (i = nvNbr0[a]; i < nvNbr0[a + 1]; i++)
+			{
+				int g = nvX[NV_GNBR + i] & NG_GATE, b = nvNbr[i];
+				if (g) { if (!nxS[NX_OPEN + g]) continue; }
+				if (wide) if (nvX[NV_GNBR + i] & NG_NARROW) continue;
+				if (nxS[NX_SEEN + base + b]) continue;
+				nxS[NX_SEEN + base + b] = 1; nxS[NX_Q + tail++] = b;
+			}
+		}
+		nxS[NX_SRC + p] = r + 1 + wide * NG_WIDEKEY; nxS[NX_SRCVER + p] = nxS[NX_VERSION];
+	}
+	return nxS[NX_SEEN + base + t];
+}
+
+// 1 once after a gate has moved: the walking bot works its step out again (a new way, or none).
+function int ng_changed (int p)
+{
+	if (!NV_GATES) return 0;
+	ng_poll();
+	if (nxS[NX_WALKVER + p] == nxS[NX_VERSION]) return 0;
+	nxS[NX_WALKVER + p] = nxS[NX_VERSION];
+	return 1;
+}
+// ---------------------------------------------------------------------------------------------------------------
+
+// The tables' direction out of cell c: toward cell g in its own region (nr < 0), else toward the neighbour region nr.
+// -1 when nr is not a neighbour.
+function int nv_tdir (int c, int g, int nr)
+{
+	int r = nv_region(c), i, v;
+	if (nr < 0)
+	{
+		int n = nvRegSize[r];
+		i = nvLocBase[r] + nv_local(c) * n + nv_local(g);
+		return (nvLocal[i / 10] >> ((i % 10) * 3)) & 7;
+	}
+	for (i = nvNbr0[r]; i < nvNbr0[r + 1]; i++) if (nvNbr[i] == nr) break;
+	if (i >= nvNbr0[r + 1]) return -1;
+	i -= nvNbr0[r];
+	v = nvSlot[c * NV_SLOTS + i / 10];
+	return (v >> ((i % 10) * 3)) & 7;
+}
+
+// The direction to leave cell c by on the way to cell g, -1 when there is no way. (A wide body's: nw_dir_wide.)
+function int nv_dir (int c, int g)
+{
+	if (nxS[NX_WIDE + ng_who()]) return nw_dir_wide(c, g);
+	int r = nv_region(c), t = nv_region(g);
+	if (r == t) return nv_tdir(c, g, -1);
+	int nr = ng_route(r, t);                 // the gates section: the fixed table, or the way open now
+	if (nr == 0xFFFF) return -1;
+	return nv_tdir(c, g, nr);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Links that need more than walking (tools/nav_links.py; the array nvX holds one record per such link, by the offsets NV_X*).
+//   NW_SWITCH  a door or lift worked from a switch: the bot walks to the record's stand point, faces its aim point
+//              on the use line, presses use, comes back and passes while the way is open. A lift's switch is used
+//              from on the lift: the bot rides up with it and walks off at the top.
+//   NW_POLY    a swinging or sliding door (a polyobject): the same, the use line being the door's own face. It
+//              has no sector to read: it is open when two points either side of it see each other.
+// A cell that reaches into such a door's sector counts as behind the door: links into it are switch links, links
+// out of it have a record of type 0 (a bot in it got there through the open door).
+// nw_think calls in: nl_via (every tic), nl_find (with each new step), nl_hold, nl_speed and nl_push (the link
+// being taken), nl_reset.
+// Log lines: NVSWITCH go, NVSWITCH press, NVSWITCH giveup (NVPOLY ... for a polyobject door); NVFAIL switch.
+#define NW_SWITCH 10         // this kind and the ones after it have records
+#define NW_POLY 11
+#define NW_TELE 12           // across a teleport line: the record's cell is where the bot comes out
+#define NL_LEAP 64.0         // a body does not move this far in a tic unless it was teleported
+#define NL_TELE_GAP 35       // ... and a bot that pushed across the same line this many tics ago
+#define NL_TELE_CLEAR 96     // a body this near a teleporter's way out (units) is in the way: the bot waits to cross
+#define NL_TELE_WAIT 105     // tics a bot waits short of a teleporter for a team-mate on its way out before the walk ends
+#define NL_TELE_ROOM 96.0    // a bot held while another crosses steps back until this far from the point beyond the line
+#define NL_K_BACK 0x80       // NX_KEYS: the speed is backwards (nl_keys)
+#define NL_TELE_ALL 525      // tics from a bot's first NVTELE go at a teleporter to through or NVFAIL telequeue: three
+                             // claimants' NL_AT_MAX turns
+
+// 1 when another body stands at the way out of teleporter record r, 2 when another bot is crossing the same line now. A body that crosses then kills the one standing
+// there (a telefrag: TARNHILL, 2026-12-09, a seeker that had come through and stood on the pad was killed by the next).
+// Only a team-mate counts: a hider beside the way out held every seeker whose route crossed the pad for as long as he
+// stood there (DEATHROW pad 288, 40 s, srvtele-2 / -3, 2026-12-11); a seeker crosses onto him as a person would. The
+// team is the server's own (GetPlayerInfo), asked only of a body that is near the way out.
+function int nl_tele_busy (int p, int r)
+{
+	int c = nvX[NV_XCELL + r], t = Timer();
+	int cx = nv_cx(c), cy = nv_cy(c), cz = nvZ[c];
+	for (int q = 0; q < NW_MAXP; q++)
+	{
+		if (q == p || t - nwPT[q] > NW_STALE) continue;
+		// Another bot crossing the same line now comes out there first: two that set out tics apart both found
+		// the way out clear, and the second killed the first (TARNHILL, 2026-12-09).
+		if (nl_tele_same(nxS[NX_TELE + q] - 1, r))
+			if (t - nxS[NX_TELEGO + q] < NL_TELE_GAP) return 2;
+		if (nw_abs((nwPZ[q] >> 16) - cz) >= 64) continue;
+		if (VectorLength(nwPX[q] - (cx << 16), nwPY[q] - (cy << 16)) >> 16 < NL_TELE_CLEAR)
+			if (GetPlayerInfo(q, PLAYERINFO_TEAM) == GetPlayerInfo(p, PLAYERINFO_TEAM)) return 1;
+	}
+	return 0;
+}
+// 1 when teleporter records q and r lead out at the same place (one line has a record per cell before it: DEATHROW
+// pad 286 from cells 120 and 135); q < 0 (no record) is never the same
+function int nl_tele_same (int q, int r)
+{
+	if (q < 0) return 0;
+	return nvX[NV_XCELL + q] == nvX[NV_XCELL + r];
+}
+// 1 when no other bot crossing to teleporter record r's way out stands nearer its point beyond the line than (x, y)
+function int nl_tele_front (int p, int r, int x, int y)
+{
+	int ax = nl_px(nvX[NV_XAIM + r]), ay = nl_py(nvX[NV_XAIM + r]), t = Timer();
+	int d = VectorLength(x - ax, y - ay);
+	for (int q = 0; q < NW_MAXP; q++)
+	{
+		if (q == p || t - nwPT[q] > NW_STALE) continue;
+		if (!nl_tele_same(nxS[NX_TELE + q] - 1, r)) continue;
+		if (VectorLength(nwPX[q] - ax, nwPY[q] - ay) < d) return 0;
+	}
+	return 1;
+}
+#define NL_T_DOOR 1          // record types (nvXType bits 0-3; 0: always open): open when the tagged sector stands open
+#define NL_T_LIFT 2          // open when the tagged lift is level with the cell off the lift
+#define NL_T_SIGHT 3         // open when the record's two points see each other (a polyobject door)
+#define NL_T_TELE 4          // a teleport line (NW_TELE); with a tag, behind a door worked from a switch: open when the door is
+#define NL_F_FLOOR 0x1000000 // nvXType flag: the door is open when its floor is within 16 of nvXFar (its floor moves)
+#define NL_F_CROSS 0x2000000 // nvXType flag: the switch is a line walked over (stand point before it, aim point beyond)
+#define NL_F_FIT 0x4000000   // nvXType flag: a polyobject door of two-sided lines: open when a spot fits on its shut leaf
+#define NL_F_HAND 0x8000000  // nvXType flag: a door used by hand is on the link too: once the record reads open, the bot uses it
+#define NL_F_MULTI 0x10000000 // Death Row cell MULTISWITCH: keep pressing at the stand point until this door opens
+#define NL_DK_NAVSTATE 853   // maps/duke/dukefx.acs: completed state of a switch-driven rotating sector
+#define NL_CROSS_DONE 6.0    // this near the aim point beyond such a line (at least 10 beyond it) the bot has walked over it
+#define NL_TID 9601          // the two map spots of the sight test (NL_TID, NL_TID + 1)
+#define NL_REPRESS 70        // tics a bot waits for a door or lift to answer before it uses the switch again
+#define NL_TRIES 8           // uses of switches on one walk before the destination is given up
+#define NL_GO_MAX 1050       // tics on the way to one switch before the try counts as failed
+#define NL_NEAR 40.0         // this near the stand point the bot is at the switch, whatever cell it is counted in
+#define NL_RIDE_MAX 420      // tics a bot stays with a lift it called before it starts over
+#define NL_STAND 12.0        // this near the stand point: turn to the line and press
+#define NL_COAST 10.0        // a body that lets go of forward slides on about this many tics' worth of its speed
+#define NL_AT_MAX 175        // tics at one switch before the try counts as failed
+#define NL_UNDER_DOOR 56.0   // less room than this over a body: it stands under a door (on its way out)
+
+// (this section's state of each player is in nxS, the gates section's array: NX_REC to NX_TELEY)
+
+function int nl_px (int v) { return (((v >> 16) & 0xFFFF) + NV_X0) << 16; }
+function int nl_py (int v) { return ((v & 0xFFFF) + NV_Y0) << 16; }
+
+// The step is worked out again at the next steering (the tables' answer kept ahead of time was for another goal).
+function void nl_fresh (int p) { nwFresh[p] = 1; nwD2C[p] = -1; }
+
+// The keys of a tic this section steers (nl_via returned -2): forward along the view at the speed in nlKeys, by the
+// walker's keys (pressed fully or not at all), and use. To the other bots the body stands.
+function int nl_keys (int p)
+{
+	int k = nxS[NX_KEYS + p], f = k & 127, a = GetActorAngle(0);
+	nwUX[p] = 0; nwUY[p] = 0;
+	if (!f) return k & NW_K_USE;
+	if (k & NL_K_BACK) f = -f;
+	return (k & NW_K_USE) | nw_keys(p, cos(a) / 100 * f, sin(a) / 100 * f, a);
+}
+
+function void nl_reset (int p)
+{
+	nxS[NX_REC + p] = 0; nxS[NX_VIA + p] = 0; nxS[NX_PRESSN + p] = 0; nxS[NX_PRESST + p] = 0; nxS[NX_AT + p] = 0; nxS[NX_AIM + p] = 0; nxS[NX_RIDE + p] = 0;
+	nxS[NX_TELE + p] = 0; nxS[NX_LWAIT + p] = 0;
+}
+
+// The cell the step being worked out leads to: n, the neighbour; of a teleporter link the cell of its record.
+function int nl_next (int p, int n)
+{
+	if (nwK1[p] != NW_TELE || nxS[NX_REC + p] <= 0) return n;
+	return nvX[NV_XCELL + nxS[NX_REC + p] - 1];
+}
+
+// The record of the link out of cell c in direction d, -1 when it has none.
+function int nl_find (int c, int d)
+{
+	int key = c * 8 + d, lo = 0, hi = NV_XLINKS - 1;
+	while (lo <= hi)
+	{
+		int mid = (lo + hi) >> 1;
+		if (nvX[NV_XKEY + mid] == key) return mid;
+		if (nvX[NV_XKEY + mid] < key) lo = mid + 1;
+		else hi = mid - 1;
+	}
+	return -1;
+}
+
+// ---- a wide body's way (radius over 16: the Berserker) -------------------------------------------------------
+// The route tables are shared by every class and take links only a radius-16 body fits (a narrow doorway, a small
+// crouched way) where the way round is long. A wide body is routed over the region edges he fits (ng_route's rows,
+// NG_NARROW left out; tools/nav-build.py grows no region over a link he does not fit, so each region is one place
+// for him); inside a region he takes the tables' way to the next region when every step of it fits him, else the
+// shortest way he fits, searched over this region's and the next one's cells (at most 2 * 40).
+#define NW_REGION_STEPS 64
+#define NW_BFS_N 128
+
+// The cell the link out of c in direction d leads to (a teleport line's: its record's), -1 none.
+function int nw_link_to (int c, int d)
+{
+	int k = nv_kind(c, d);
+	if (!k || k == NW_AVOID) return -1;
+	if (k == NW_TELE)
+	{
+		int r = nl_find(c, d);
+		if (r < 0) return -1;
+		return nvX[NV_XCELL + r];
+	}
+	return nv_nbr(c, d);
+}
+
+// Does a wide body fit the link from c in direction d to n? (nw_think's test: no narrow link, no crouched step into
+// or out of a cell whose crouched way fits a radius-16 body only.)
+function int nw_fits (int c, int d, int n)
+{
+	int cs = nvStorey[c], ns = nvStorey[n], cr = (cs | ns) & NW_S_CROUCH;
+	if (cs & NW_S_NARROW) { if ((cs >> (16 + d)) & 1) return 0; }
+	else cr |= (cs >> (16 + d)) & 1;
+	if (cr) if ((cs | ns) & NW_S_SMALL) return 0;
+	// a link he was stuck on (one the data takes for wide with no room to spare: nw_think's stuck check)
+	if (nxS[NX_WBAD + ng_who()] == c * 8 + d + 1) return 0;
+	return 1;
+}
+
+// 1 when some way out of cell n fits a wide body.
+function int nw_fit_out (int n)
+{
+	for (int d = 0; d < 8; d++)
+	{
+		int m = nw_link_to(n, d);
+		if (m >= 0) if (nw_fits(n, d, m)) return 1;
+	}
+	return 0;
+}
+
+// nw_fits, and never down a drop into a cell he cannot leave: TARNHILL's cell 3542, a pocket 96 below 3541 whose ways
+// out are all narrow, held the Berserker 97 s to the end of a round (acc16-s4t, 2026-12-10).
+function int nw_fit (int c, int d, int n)
+{
+	if (!nw_fits(c, d, n)) return 0;
+	if (nv_kind(c, d) == NW_DROP) if (!nw_fit_out(n)) return 0;
+	return 1;
+}
+
+function int nw_dir_wide (int c, int g)
+{
+	int r = nv_region(c), t = nv_region(g), nr = -1, i, x, d, n;
+	if (r != t)
+	{
+		nr = ng_route(r, t);
+		if (nr == 0xFFFF) return -1;
+	}
+	int d0 = nv_tdir(c, g, nr);
+	if (d0 < 0) return -1;
+	// the tables' way out of this region (or to g): every step of it fits him
+	x = c;
+	for (i = 0; i < NW_REGION_STEPS; i++)
+	{
+		d = nv_tdir(x, g, nr);
+		n = nw_link_to(x, d);
+		if (n < 0) break;
+		if (!nw_fit(x, d, n)) break;
+		x = n;
+		if (x == g) return d0;
+		if (nv_region(x) != r) return d0;
+	}
+	// else the shortest way he fits, over this region's cells (and the next region's), to g or into the next region
+	for (i = 0; i < NW_BFS_N; i++) nxS[NX_BF + i] = 0;
+	int head = 0, tail = 1, f, rn, s;
+	nxS[NX_BQ] = c; nxS[NX_BF + nv_local(c)] = 9;
+	while (head < tail)
+	{
+		x = nxS[NX_BQ + head]; head++;
+		for (d = 0; d < 8; d++)
+		{
+			n = nw_link_to(x, d);
+			if (n < 0) continue;
+			rn = nv_region(n);
+			s = nv_local(n);
+			if (rn != r) { if (rn != nr) continue; s += 64; }
+			if (nxS[NX_BF + s]) continue;
+			if (!nw_fit(x, d, n)) continue;
+			f = d + 1;
+			if (x != c) { if (nv_region(x) == r) f = nxS[NX_BF + nv_local(x)]; else f = nxS[NX_BF + 64 + nv_local(x)]; }
+			nxS[NX_BF + s] = f;
+			if (n == g) return f - 1;
+			if (rn == nr) return f - 1;
+			if (tail < NW_BFS_N) { nxS[NX_BQ + tail] = n; tail++; }
+		}
+	}
+	return -1;
+}
+
+// Do the two points of record r (a polyobject door's) see each other? At the height of cell c.
+function int nl_sight (int r, int c)
+{
+	if (!ThingCount(T_NONE, NL_TID)) SpawnForced("MapSpot", 0, 0, 0, NL_TID, 0);
+	if (!ThingCount(T_NONE, NL_TID + 1)) SpawnForced("MapSpot", 0, 0, 0, NL_TID + 1, 0);
+	int z = (nvZ[c] + 32) << 16;
+	// A spot that does not fit at its point (its radius 20 on a wall or the door) stays where it was (P_MoveThing,
+	// p_things.cpp:174-175), and the test would compare old places: such a door reads open, as it mostly did
+	// before (both spots still at the map's origin). tools/nav_map.py places the points where a spot fits; DEATHROW's
+	// hologram ring read open while it was shut (2026-12-10).
+	// A leaf of two-sided lines (DEATHROW's swinging doors, ops 24 and 25) does not stop sight: a two-sided line passes
+	// sight by its opening (p_sight.cpp, P_SightCheckLine), so such a door read open while shut and the bots walked
+	// into it (wop24, wring8, 2026-12-11). Its lines block bodies (blocking): the door is open when a spot fits halfway
+	// between the two points, on the shut leaf (P_TestMobjLocation, p_things.cpp:175).
+	if (nvX[NV_XTYPE + r] & NL_F_FIT)
+		return SetActorPosition(NL_TID, (nl_px(nvX[NV_XTAG + r]) >> 1) + (nl_px(nvX[NV_XFAR + r]) >> 1),
+			(nl_py(nvX[NV_XTAG + r]) >> 1) + (nl_py(nvX[NV_XFAR + r]) >> 1), z, 0);
+	if (!SetActorPosition(NL_TID, nl_px(nvX[NV_XTAG + r]), nl_py(nvX[NV_XTAG + r]), z, 0)) return 1;
+	if (!SetActorPosition(NL_TID + 1, nl_px(nvX[NV_XFAR + r]), nl_py(nvX[NV_XFAR + r]), z, 0)) return 1;
+	return CheckSight(NL_TID, NL_TID + 1, 0);
+}
+
+// The log line of record r: "NVSWITCH <what>", or "NVPOLY <what>" for a polyobject door.
+function void nl_log (int r, str what, int p, int c)
+{
+	if ((nvX[NV_XTYPE + r] & 15) == NL_T_SIGHT) nw_log(StrParam(s:"NVPOLY ", s:what), p, c);
+	else nw_log(StrParam(s:"NVSWITCH ", s:what), p, c);
+}
+
+// The record whose stand point the bot uses for record r: r, or after an odd number of presses on this walk the
+// switch that unlocks r's door when the data has one (nav-build.py write_acs: key NV_CELLS * 8 + r). The door is
+// pressed first; while it stays shut (locked), the switch, then the door again. DEATHROW's harbour door (op 12) is
+// locked at the start and unlocked by the SLOTDOOR beside it (2026-12-11).
+function int nl_unlock (int p, int r)
+{
+	int u;
+	// A teleporter behind a door (DEATHROW's pads 286 / 288): the keyed record is the switch, used at every press
+	if ((nvX[NV_XTYPE + r] & 15) == NL_T_TELE)
+	{
+		u = nl_find(NV_CELLS + r / 8, r % 8);
+		if (u < 0) return r;
+		return u;
+	}
+	if (!(nxS[NX_PRESSN + p] & 1)) return r;
+	u = nl_find(NV_CELLS + r / 8, r % 8);
+	if (u < 0) return r;
+	return u;
+}
+
+// Is the sector door of record r open? By its height; a door whose floor moves (one with a 3D floor for its upper
+// half has its ceiling far above it, shut or open) by where its floor is.
+function int nl_door (int r)
+{
+	int tag = nvX[NV_XTAG + r];
+	if (!tag) return 1;
+	// the open floor height is stored as read at (0, 0) (nav-build.py), so that test reads there too
+	if (nvX[NV_XTYPE + r] & NL_F_FLOOR) return nw_abs((GetSectorFloorZ(tag, 0, 0) >> 16) - nvX[NV_XFAR + r]) <= 16;
+	// the gap at a point inside the door (NV_XPT): DEATHROW's sloped Duke doors read wrong at (0, 0)
+	int x = 0, y = 0, v = nvX[NV_XPT + r];
+	if (v) { x = nl_px(v) >> 16; y = nl_py(v) >> 16; }
+	return GetSectorCeilingZ(tag, x, y) - GetSectorFloorZ(tag, x, y) >= 56.0;
+}
+
+// Is the way of record r open now, for the link from cell c to cell n?
+function int nl_open (int r, int c, int n)
+{
+	int type = nvX[NV_XTYPE + r] & 15, tag = nvX[NV_XTAG + r];
+	if (type == NL_T_SIGHT)
+	{
+		// NV_XPT is signed (op + 1) for the rotating ring: positive for its turned opening,
+		// negative for the opening it covers when turned. The map script returns -1 during a turn.
+		int state = nvX[NV_XPT + r];
+		if (state)
+		{
+			int now = ACS_ExecuteWithResult(NL_DK_NAVSTATE, nw_abs(state) - 1, 0, 0);
+			return now >= 0 && now == (state > 0);
+		}
+		return nl_sight(r, c);
+	}
+	if (type == NL_T_DOOR) return nl_door(r);
+	if (type == NL_T_TELE) return nl_door(r);          // no tag: open (nl_door)
+	if (type == NL_T_LIFT)
+	{
+		// a lift's cells are at its rest height: it must be level with the cell off the lift
+		int want = nvZ[c];
+		if (nv_flags(c) & NW_F_LIFT) want = nvZ[n];
+		int lx = 0, ly = 0, v = nvX[NV_XPT + r];      // inside the lift (none is sloped yet, 2026-12-11)
+		if (v) { lx = nl_px(v) >> 16; ly = nl_py(v) >> 16; }
+		return nw_abs((GetSectorFloorZ(tag, lx, ly) >> 16) - want) <= 24;
+	}
+	return 1;
+}
+
+// Turns the body toward (tx, ty) at the walker's turn rate; returns what is left of the turn.
+function int nl_face (int tx, int ty)
+{
+	int cur = GetActorAngle(0);
+	int diff = (VectorAngle(tx - GetActorX(0), ty - GetActorY(0)) - cur) & 0xFFFF;
+	if (diff >= 0.5) diff -= 1.0;
+	int turn = FixedMul(diff, NW_TURN_EASE);
+	if (nw_abs(turn) < 0.004) turn = diff;
+	if (turn > NW_TURN_MAX) turn = NW_TURN_MAX;
+	if (turn < -NW_TURN_MAX) turn = -NW_TURN_MAX;
+	SetActorAngle(0, (cur + turn) & 0xFFFF);
+	return nw_abs(diff - turn);
+}
+
+// Called every tic of a walk with the bot's cell. A switch link whose way is shut sends the bot to the switch
+// first. Returns the cell to walk to instead of the goal, -1 when there is nothing to do, or -2 when this tic is
+// steered here (keys in nlKeys: from the stand cell the bot steps to the stand point, turns to the line and uses it).
+function int nl_via (int p, int c, int x, int y)
+{
+	int t = Timer();
+	int r = nxS[NX_VIA + p] - 1;
+	nxS[NX_KEYS + p] = 0;
+	if (nxS[NX_RIDE + p])
+	{
+		// On the lift it called: toward the cell at the top (against the edge until the lift is level with it).
+		// The cells of the lift are at its rest height, so the bot's cell stays the one it pressed in.
+		if (c == nxS[NX_VIAN + p] || t - nxS[NX_PRESST + p] > NL_RIDE_MAX) { nxS[NX_RIDE + p] = 0; nl_fresh(p); return -1; }
+		// The lift has not moved since the press (the floor under the bot still at the cell's height): the press
+		// missed. A seeker drops a use pressed while it looks elsewhere (bots/SEEKER.acs sk_move), and the bot
+		// waited out NL_RIDE_MAX for a lift that never came, 12 s at a time (TARNHILL's lift at (2316, 5804),
+		// 2026-12-10). It goes back to the switch and presses again.
+		if (t - nxS[NX_PRESST + p] > NL_REPRESS) if (nw_abs(GetActorFloorZ(0) - (nvZ[nxS[NX_VIAC + p]] << 16)) < 4.0)
+		{
+			nl_log(nxS[NX_RIDE + p] - 1, "repress", p, c);
+			nxS[NX_RIDE + p] = 0; nl_fresh(p); return -1;
+		}
+		if (nl_face(nv_cx(nxS[NX_VIAN + p]) << 16, nv_cy(nxS[NX_VIAN + p]) << 16) < 0.05) nxS[NX_KEYS + p] = 60;
+		return -2;
+	}
+	if (nxS[NX_TELE + p])
+	{
+		// Walking into a teleporter: on at the point beyond the line until the body is somewhere else.
+		int tr = nxS[NX_TELE + p] - 1;
+		int leap = VectorLength(x - nxS[NX_TELEX + p], y - nxS[NX_TELEY + p]) > NL_LEAP;
+		nxS[NX_TELEX + p] = x; nxS[NX_TELEY + p] = y;
+		if (leap)
+		{
+			// Through. Where it came out the column may hold no cell (a pad too small for one): the bot is then
+			// taken for the record's cell and walks to its point, as a bot off the data does.
+			int here = nv_stand(x, y, GetActorZ(0));
+			if (here < 0)
+			{
+				here = nvX[NV_XCELL + tr];
+				nwOnX[p] = nv_cx(here) << 16; nwOnY[p] = nv_cy(here) << 16;
+			}
+			nwCell[p] = here;
+			nwCol[p] = -1; nwOdd[p] = 0; nl_fresh(p);
+			// (no way back through the line: the walk starts anew here)
+			nwEX[p] = 0; nwEY[p] = 0; nwPast[p] = 0;
+			nwCrN[p] = 0; nw_crumb(p, x, y);
+			nxS[NX_TELE + p] = 0; nxS[NX_TELE0 + p] = 0;
+			nw_log("NVTELE through", p, nwCell[p]);
+			return -2;
+		}
+		if (c != nxS[NX_TELEC + p])
+		{
+			nxS[NX_TELE + p] = 0;
+			return -1;                                // walked into another cell: its own step
+		}
+		// its door shut again before the crossing: back to the switch (below, with the next tic)
+		if (!nl_open(tr, c, c)) { nxS[NX_TELE + p] = 0; nxS[NX_TELE0 + p] = 0; nl_fresh(p); return -1; }
+		if (t - nxS[NX_TELET + p] > NL_AT_MAX) { nxS[NX_TELE + p] = 0; nxS[NX_TELE0 + p] = 0; nw_end(p, 3, "NVFAIL tele"); return -2; }
+		// the whole stay, held tics too: a line nobody gets across (its far side blocked, a door shut on it) holds a
+		// queue at most this long
+		if (t - nxS[NX_TELE0 + p] > NL_TELE_ALL) { nxS[NX_TELE + p] = 0; nxS[NX_TELE0 + p] = 0; nw_end(p, 3, "NVFAIL telequeue"); return -2; }
+		// someone on the way out: stand facing the line until it is clear. Tics held while a team-mate crosses the
+		// same line are not counted against NL_AT_MAX (four sent through at once cross one after another); that one's
+		// own count still ends a crossing that cannot be made.
+		int tbusy = nl_tele_busy(p, tr);
+		if (tbusy == 2)
+		{
+			nxS[NX_TELET + p]++;
+			// held near the line, it steps back out of the way: pad 286's mouth is 48 wide, and a bot waiting beside
+			// the one crossing kept it from lining up with the mouth (ead2d4a's round, p1 at 387 -1022 and p2 at
+			// 383 -1055 for 175 tics)
+			if (VectorLength(x - nl_px(nvX[NV_XAIM + tr]), y - nl_py(nvX[NV_XAIM + tr])) < NL_TELE_ROOM)
+				if (nl_face(nl_px(nvX[NV_XAIM + tr]), nl_py(nvX[NV_XAIM + tr])) < 0.05) nxS[NX_KEYS + p] = NL_K_BACK | 25;
+		}
+		if (tbusy) return -2;
+		// The crossing is claimed (NX_TELEGO, which holds the others on this line for NL_TELE_GAP) by the bot nearest the
+		// point beyond the line of those crossing it: the first in the player loop claimed it every tic it pushed, from
+		// behind the others at the line; they stood and it could not get past them, and all four failed together every
+		// 177 tics for 82 s (DEATHROW pad 286, four seekers sent through in the same tics, release ead2d4a's round,
+		// 2026-12-11).
+		if (nl_face(nl_px(nvX[NV_XAIM + tr]), nl_py(nvX[NV_XAIM + tr])) < 0.05)
+		{
+			nxS[NX_KEYS + p] = 60;
+			if (nl_tele_front(p, tr, x, y)) nxS[NX_TELEGO + p] = t;
+		}
+		return -2;
+	}
+	if (!nwFresh[p])
+	{
+		if (nwK1[p] == NW_TELE)
+		{
+			// (a teleporter behind a shut door is not walked into: its switch first, below)
+			if (nxS[NX_REC + p] > 0) if (nl_open(nxS[NX_REC + p] - 1, c, nwNext[p]))
+			{
+				nxS[NX_TELE + p] = nxS[NX_REC + p]; nxS[NX_TELEC + p] = c; nxS[NX_TELET + p] = t; nxS[NX_TELEX + p] = x; nxS[NX_TELEY + p] = y;
+				// a go again after stepping back into another cell keeps the stay's first tic (NL_TELE_ALL)
+				if (!nxS[NX_TELE0 + p] || t - nxS[NX_TELE0 + p] > NL_TELE_ALL) nxS[NX_TELE0 + p] = t;
+				nw_log("NVTELE go", p, c);
+				return -2;
+			}
+		}
+	}
+	if (r < 0)
+	{
+		if (nwFresh[p] || nwK1[p] < NW_SWITCH || nxS[NX_REC + p] <= 0 || nwCell[p] != c) return -1;
+		r = nxS[NX_REC + p] - 1;
+		if (nl_open(r, c, nwNext[p])) return -1;
+		// on the lift it called from beside it, going up: it stays with it (no second walk to the switch)
+		if ((nvX[NV_XTYPE + r] & 15) == NL_T_LIFT)
+		{
+			if (GetActorFloorZ(0) - (nvZ[c] << 16) > 4.0) return -1;
+		}
+		if (nxS[NX_PRESST + p] && t - nxS[NX_PRESST + p] < NL_REPRESS) return -1;      // just used: nl_hold keeps the bot waiting
+		// a multi-switch takes up to four presses to come round to this door (the record's presses): as many more tries
+		if (nxS[NX_PRESSN + p] >= NL_TRIES + ((nvX[NV_XTYPE + r] >> 16) & 7)) { nw_end(p, 3, "NVFAIL switch"); return -2; }
+		nxS[NX_VIA + p] = r + 1; nxS[NX_VIAC + p] = c; nxS[NX_VIAN + p] = nwNext[p]; nxS[NX_AT + p] = 0; nxS[NX_AIM + p] = 0; nxS[NX_GOT + p] = t;
+		nl_fresh(p);                               // the step is worked out again, toward the switch
+		nl_log(r, "go", p, c);
+	}
+	else if (nl_open(r, nxS[NX_VIAC + p], nxS[NX_VIAN + p]))
+	{
+		nxS[NX_VIA + p] = 0; nl_fresh(p);                 // somebody else opened it meanwhile
+		return -1;
+	}
+	else if (nvX[NV_XTYPE + r] & NL_F_MULTI)
+	{
+		// A MULTISWITCH cycles four cell doors. Returning to the cell after every press costs a whole
+		// trip across the hall and may find the wrong door open. Stay here until this door is up.
+		if (nxS[NX_PRESSN + p] >= NL_TRIES + ((nvX[NV_XTYPE + r] >> 16) & 7))
+			{ nw_end(p, 3, "NVFAIL switch"); return -2; }
+		if (nxS[NX_PRESST + p] && t - nxS[NX_PRESST + p] < NL_REPRESS) return -2;
+	}
+	else if (!nxS[NX_AT + p] && !nwFresh[p] && nwK1[p] >= NW_SWITCH && nxS[NX_REC + p] > 0 && nxS[NX_REC + p] - 1 != r && nwCell[p] == c)
+	{
+		// another shut door on the way to the switch: that door's switch first (the walk comes back to this one)
+		// (acc's && does not stop at a false left side: nl_open is asked only once the record is known to exist)
+		if (!nl_open(nxS[NX_REC + p] - 1, c, nwNext[p]))
+		{
+			r = nxS[NX_REC + p] - 1;
+			nxS[NX_VIA + p] = r + 1; nxS[NX_VIAC + p] = c; nxS[NX_VIAN + p] = nwNext[p]; nxS[NX_GOT + p] = t;
+			nl_fresh(p);
+			nl_log(r, "go", p, c);
+		}
+	}
+	int q = nl_unlock(p, r);
+	int s = nvX[NV_XCELL + q];
+	int sx = nl_px(nvX[NV_XSTAND + q]), sy = nl_py(nvX[NV_XSTAND + q]);
+	int ax = nl_px(nvX[NV_XAIM + q]), ay = nl_py(nvX[NV_XAIM + q]);
+	if (c != s && !nxS[NX_AT + p] && (VectorLength(sx - x, sy - y) > NL_NEAR || nw_abs(nvZ[c] - nvZ[s]) > 32))
+	{
+		if (t - nxS[NX_GOT + p] <= NL_GO_MAX) return s;
+		nxS[NX_AT + p] = NL_AT_MAX;                          // never got there: give this try up
+	}
+	// at the switch (the stand point may lie in the next column: the bot stays with it once it reached the cell)
+	if (++nxS[NX_AT + p] > NL_AT_MAX)
+	{
+		nxS[NX_VIA + p] = 0; nxS[NX_PRESSN + p]++; nxS[NX_PRESST + p] = t; nl_fresh(p);
+		nl_log(r, "giveup", p, c);
+		return -1;
+	}
+	int ds = VectorLength(sx - x, sy - y);
+	int vel = VectorLength(GetActorVelX(0), GetActorVelY(0));
+	// At the stand point (the data's stand points work from 14 round them, nav_links.py USE_SLACK); a bot that
+	// cannot get nearer (a wide body in a narrow place) uses the line from where it stopped, when that is
+	// within the use range (64, less a margin).
+	if (ds <= NL_STAND || (vel < 0.5 && (ds < 14.0 || (nxS[NX_AT + p] > 35 && VectorLength(ax - x, ay - y) < 54.0))))
+		nxS[NX_AIM + p] = 1;
+	// Run past the stand point at speed, the body slides on out of the use's reach: back to the point first
+	// (DEATHROW's multiswitch: pressed 8 times from 76 units off its aim point, 2026-12-09).
+	if (nxS[NX_AIM + p]) if (ds > NL_STAND) if (VectorLength(ax - x, ay - y) > 60.0) nxS[NX_AIM + p] = 0;
+	if (!nxS[NX_AIM + p])
+	{
+		// forward is let go early: the body slides on to the point
+		if (nl_face(sx, sy) < 0.05 && ds > FixedMul(vel, NL_COAST))
+		{
+			nxS[NX_KEYS + p] = 50;
+			if (ds < 32.0) nxS[NX_KEYS + p] = 25;
+		}
+		return -2;
+	}
+	// A line walked over (nav_links.cross_spots): from the stand point the bot walks on to the aim point beyond the
+	// line, and the crossing is its press (TARNHILL's sunken pools, line 339, 2026-12-11).
+	int pressed = 0;
+	if (nvX[NV_XTYPE + q] & NL_F_CROSS)
+	{
+		if (VectorLength(ax - x, ay - y) > NL_CROSS_DONE)
+		{
+			if (nl_face(ax, ay) < 0.05) nxS[NX_KEYS + p] = 50;
+			return -2;
+		}
+		pressed = 1;
+	}
+	else if (nl_face(ax, ay) < 0.01 && nw_use_ok(x, y, t))
+	{
+		nw_use_mark(x, y, t);
+		nxS[NX_KEYS + p] = NW_K_USE;
+		pressed = 1;
+	}
+	if (pressed)
+	{
+		nxS[NX_PRESST + p] = t; nxS[NX_PRESSN + p]++;
+		if ((nvX[NV_XTYPE + r] & 15) == NL_T_LIFT && (nv_flags(nxS[NX_VIAC + p]) & NW_F_LIFT)) nxS[NX_RIDE + p] = r + 1;
+		if (nvX[NV_XTYPE + r] & NL_F_MULTI) { nxS[NX_AT + p] = 0; nxS[NX_AIM + p] = 1; }
+		else { nxS[NX_VIA + p] = 0; nl_fresh(p); }
+		if (q != r) nl_log(r, "unlock", p, c);
+		else nl_log(r, "press", p, c);
+	}
+	return -2;
+}
+
+// 1 while the bot must stand and wait before the link it is taking (cell c to n, kind k): a shut door, a lift
+// that is not level yet.
+function int nl_hold (int p, int c, int n, int k)
+{
+	if (k < NW_SWITCH || nxS[NX_REC + p] <= 0 || nxS[NX_VIA + p]) return 0;       // on its way to a switch a bot never waits
+	// Standing on a floor that has risen under it (a door shutting with the bot in it): on and out. A bot that
+	// waited there kept the door from ever shutting, and a door that is busy answers no switch.
+	if (GetActorFloorZ(0) - (nvZ[c] << 16) > 4.0) return 0;
+	int r = nxS[NX_REC + p] - 1;
+	// A free link out of a doorway (type 0: the bot came in while the door stood open) whose door has been shut
+	// behind it, with its switch on the far side: the bot waits at the door instead of pushing into it. DEATHROW's
+	// cell doors (tags 361, 363, 365) are toggled in pairs by the multiswitch at (1151, 833): a seeker shut in a cell
+	// pushed at its door for 100 s (2026-12-11). Not a body under the door (its ceiling is low): it walks on out.
+	if (k == NW_SWITCH && !(nvX[NV_XTYPE + r] & 15))
+	{
+		if (!nvX[NV_XTAG + r] || GetActorCeilingZ(0) - GetActorFloorZ(0) < NL_UNDER_DOOR) return 0;
+		return !nl_door(r);
+	}
+	return !nl_open(r, c, n);
+}
+
+// A point (whole units) on lift cell n's lift: inside the lift's box (nav data: nvMvTag from NV_MVBOX) with the floor
+// and ceiling the lift has at its cell's point (lf, lc; GetSectorFloorZ / CeilingZ with tag 0 read the sector at the
+// point, p_acs.cpp:11868-11882). The heights tell the lift from the floor beside it inside its box (a cut corner); the
+// box keeps out a floor beside the lift that is level with it at its top.
+function int nl_on_sec (int n, int x, int y, int lf, int lc)
+{
+	int mi = NV_MVBOX + ((nvMeta[n] >> 24) & 255) * 2;
+	int b0 = nvMvTag[mi], b1 = nvMvTag[mi + 1];
+	if (!b0 && !b1) return 0;
+	if (x < (b0 >> 16) || x > (b1 >> 16)) return 0;
+	if (y < ((b0 << 16) >> 16) || y > ((b1 << 16) >> 16)) return 0;
+	if (GetSectorFloorZ(0, x, y) != lf) return 0;
+	return GetSectorCeilingZ(0, x, y) == lc;
+}
+
+// A lift's cells are at the height it rests at, and nv_stand finds no cell for a body on a lift that is away from
+// there, nor for one on the floor before the lift inside the lift cell's column. Such a body is in the lift cell
+// it was in already while it stays near that cell's point; in the next cell of its route, a lift cell, once it has
+// come to that cell's point (it has walked onto the lift it called down: before a lift that is up it cannot get
+// that near, NL_LIFT_NEAR is a body's radius); and until then in its own cell. -1: none of these.
+#define NL_LIFT_NEAR 16.0
+#define NL_BY_LIFT 48.0
+#define NL_LIFT_BACK 16.0   // a body waiting for a lift stands this much further from it than its cell's point
+function int nl_on_lift (int p, int col, int x, int y, int z)
+{
+	if (z > GetActorFloorZ(0)) return -1;
+	int c = nwCell[p], n = nwNext[p];
+	if (c < 0 || n < 0) return -1;
+	if (nv_flags(c) & NW_F_LIFT)
+	{
+		if (VectorLength((nv_cx(c) << 16) - x, (nv_cy(c) << 16) - y) < NL_BY_LIFT) return c;
+	}
+	if (n == c) return -1;
+	if (!(nv_flags(n) & NW_F_LIFT)) return -1;
+	// Its middle on that lift (in any of the lift's columns): in its own cell while the lift is level with it, in
+	// the lift cell once at that cell's point or carried off its own cell's height. A body that walked onto a wide
+	// lift in another column than the lift cell's was off the data and walked back and forth on it, the lift down
+	// (TARNHILL's pen lift, acc17-s8p: NVOFF at (-2875, 6841), the Berserker 50 s there)
+	if (nl_on_sec(n, x >> 16, y >> 16, GetSectorFloorZ(0, nv_cx(n), nv_cy(n)), GetSectorCeilingZ(0, nv_cx(n), nv_cy(n))))
+	{
+		if (VectorLength((nv_cx(n) << 16) - x, (nv_cy(n) << 16) - y) < NL_LIFT_NEAR) return n;
+		if (nw_abs((z >> 16) - nvZ[c]) <= 24) return c;
+		return n;
+	}
+	if (col != nwNCol[p]) return -1;
+	if (VectorLength((nv_cx(n) << 16) - x, (nv_cy(n) << 16) - y) < NL_LIFT_NEAR) return n;
+	if (nw_abs((z >> 16) - nvZ[c]) <= 24) return c;
+	return -1;
+}
+
+// 1 while a body in lift cell c, whose step leads to cell n, stands and waits: the lift is away from the cell's
+// height and not level with where the step leads (level with it the body walks off: that is how a lift is taken
+// down).
+function int nl_ride (int c, int n, int z)
+{
+	int h = z >> 16;
+	if (nw_abs(h - nvZ[c]) <= 16) return 0;
+	if (n != c) { if (nw_abs(h - nvZ[n]) <= 24) return 0; }
+	return 1;
+}
+
+// 1 when a body of radius r at (x, y) (whole units) has its box over lift cell n's lift: its middle, a corner or the
+// middle of a side is on it (a lift is wider than a body, so an edge of it across the box leaves one of these on it).
+function int nl_box_on (int n, int x, int y, int r, int lf, int lc)
+{
+	for (int k = 0; k < 9; k++)
+		if (nl_on_sec(n, x + (k % 3 - 1) * r, y + (k / 3 - 1) * r, lf, lc)) return 1;
+	return 0;
+}
+
+// 1 while lift cell n's lift is busy for bot p, which waits off it: another body has its box over the lift (on it, or
+// half on it and holding it down: a plat that meets a body goes back down, p_plats.cpp:111-114), or another walking
+// bot waits for the same lift at the same height nearer its cell's point (as near: the lower number). One rider at a
+// time, the nearest first. A body on the lift was counted in its lift cell only within NL_LIFT_NEAR of the cell's
+// point, so the followers saw the lift free, walked on behind the rider and stood with their boxes over its edge:
+// TARNHILL's prison pen lift, pen stays of 26-106 s over three tries of round 11 (2026-12-10).
+#define NL_BUSY_NEAR 256.0
+function int nl_lift_busy (int p, int n, int lf, int lc, int t)
+{
+	int lx = nv_cx(n) << 16, ly = nv_cy(n) << 16;
+	int myd = VectorLength(lx - nwPX[p], ly - nwPY[p]);
+	for (int q = 0; q < NW_MAXP; q++)
+	{
+		if (q == p) continue;
+		if (nwPT[q] < t - 4) continue;
+		if (!PlayerInGame(q)) continue;
+		int qd = VectorLength(lx - nwPX[q], ly - nwPY[q]);
+		if (qd > NL_BUSY_NEAR) continue;
+		int r = 17;
+		if (nxS[NX_WIDE + q]) r = 25;
+		if (nl_box_on(n, nwPX[q] >> 16, nwPY[q] >> 16, r, lf, lc)) return 1;
+		if (nwMode[q] == 1) if (nwAct[q] == 0) if (nwK1[q] == NW_LIFT) if (nwNext[q] >= 0) if (qd <= myd)
+			if (nw_abs(nwPZ[q] - nwPZ[p]) <= 24.0) if (qd < myd || q < p)
+				if (nl_on_sec(n, nv_cx(nwNext[q]), nv_cy(nwNext[q]), lf, lc)) return 1;
+	}
+	return 0;
+}
+#define NL_HOLD_GAP 36.0    // a waiter this near another's place to wait, and further from it than that one, holds where it is
+#define NL_WAIT_MAX 1050    // tics a bot waits off one lift before the walk is given up (NVFAIL liftwait)
+
+// The speed for this tic: the last step to a switch is taken slowly (a running body slides far past the point).
+function int nl_speed (int p, int n, int speed)
+{
+	if (!nxS[NX_VIA + p] || speed <= 40) return speed;
+	if (n == nvX[NV_XCELL + nxS[NX_VIA + p] - 1]) return 40;
+	return speed;
+}
+
+// The use key, for a bot that stands in a doorway cell on the near side of the shut door (it got into the cell's
+// column without passing the door): it uses the door in front of it, as at a door with a use line of its own.
+function int nl_push (int p, int n, int k)
+{
+	if (k < NW_SWITCH || nxS[NX_REC + p] <= 0 || nxS[NX_VIA + p] || nwSlow[p] <= 10) return 0;
+	int r = nxS[NX_REC + p] - 1, tag = nvX[NV_XTAG + r];
+	if ((nvX[NV_XTYPE + r] & 15) || !tag || Timer() - nwUseT[p] <= 35) return 0;
+	if (k == NW_POLY)
+	{
+		if (nl_sight(r, nwCell[p])) return 0;
+	}
+	else if (nl_door(r)) return 0;
+	nwUseT[p] = Timer();
+	return NW_K_USE;
+}
+// ---------------------------------------------------------------------------------------------------------------
+
+function int nw_easy (int k) { return k == NW_WALK || k == NW_STEP; }
+
+function void nw_log (str what, int p, int c)
+{
+	Log(s:what, s:" ", d:Timer(), s:" p", d:p, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ",
+		d:GetActorZ(0) >> 16, s:" cell ", d:c, s:" goal ", d:nwGoal[p], s:" t ", d:Timer() - nwT0[p]);
+}
+
+function void nw_end (int p, int mode, str what)
+{
+	if (nwWay[p])
+	{
+		nwMode[p] = nwWay[p] - 1; nwWay[p] = 0;
+		nw_log("NVWAYEND", p, nwCell[p]);
+		return;
+	}
+	nwMode[p] = mode;
+	nxS[NX_TELE0 + p] = 0;                     // (a stay at a teleporter ends with its walk: NX_TELE0)
+	nwTics[p] = Timer() - nwT0[p];
+	nw_log(what, p, nwCell[p]);
+}
+
+// ---- other bodies ----
+// Every body a walker must not walk into is kept in the list of the cell it stands in: walking bots, bots standing
+// idle (think runs for them too) and human players (nw_track). nvOcc[cell] is the cell's first body + 1.
+
+function void nw_occ_out (int p)
+{
+	int c = nwIn[p] - 1;
+	nwIn[p] = 0;
+	if (c < 0) return;
+	int q = nvOcc[c] - 1;
+	if (q == p) nvOcc[c] = nwOccNext[p];
+	else
+	{
+		for (int i = 0; i < NW_MAXP; i++)
+		{
+			if (q < 0) break;
+			if (nwOccNext[q] - 1 == p) { nwOccNext[q] = nwOccNext[p]; break; }
+			q = nwOccNext[q] - 1;
+		}
+	}
+	nwOccNext[p] = 0;
+}
+
+function void nw_occ_in (int p, int c)
+{
+	nw_occ_out(p);
+	nwOccNext[p] = nvOcc[c];
+	nvOcc[c] = p + 1;
+	nwIn[p] = c + 1;
+}
+
+// The cell the activator stands in, strictly: -1 on ground where the data has no cell (nv_locate would then take a
+// neighbouring column's cell, which may lie behind a wall).
+function int nv_stand (int x, int y, int z)
+{
+	int zf = (z >> 16) + 16;
+	int best = nv_column(((x >> 16) - NV_X0) / 64, ((y >> 16) - NV_Y0) / 64, zf);
+	if (best < 0) return -1;
+	if (nvZ[best] < zf - 56 && z <= GetActorFloorZ(0)) return -1;      // on ground far above that cell
+	return best;
+}
+
+// A body that cell c's column holds but that stands across a line from c's point (a grate or railing through the
+// column: TARNHILL's grate at y 7264 through cell 5367's column, the point south of it and a seeker north of it, 88 stuck
+// checks in one round, 2026-12-11): the cell at c's height in a neighbouring column the body stands off c's point toward
+// that c has no link to (something lies between them), the nearest such; -1 when there is none.
+function int nw_split (int c, int x, int y, int z)
+{
+	int ox = (x >> 16) - nv_cx(c), oy = (y >> 16) - nv_cy(c);
+	int gx = ((nvXY[c] >> 16) & 0xFFFF) / 64, gy = (nvXY[c] & 0xFFFF) / 64;
+	int best = -1, bd = 0x7FFFFFFF;
+	for (int d = 0; d < 8; d++)
+	{
+		if (nvDX[d] * ox + nvDY[d] * oy <= 0) continue;
+		int n = nv_column(gx + nvDX[d], gy + nvDY[d], (z >> 16) + 16);
+		if (n < 0) continue;
+		if (nw_abs(nvZ[n] - nvZ[c]) > 16) continue;
+		if (nv_kind(c, d)) if (nv_nbr(c, d) == n) continue;        // linked: on the same side of whatever is there
+		int dd = VectorLength((nv_cx(n) << 16) - x, (nv_cy(n) << 16) - y);
+		if (dd < bd) { bd = dd; best = n; }
+	}
+	return best;
+}
+
+// One more stuck check of player p over cell c at (x, y) (nw_cut): counted with the ones before when they were at this
+// place and floor height within NW_CUT_GAP tics, else the count starts again here. 1 when it marks him cut off: the
+// walk ends (NVFAIL cutoff; NVCUTX: the cell, the feet and the cell's height).
+function int nw_cut_count (int p, int c, int x, int y, int t)
+{
+	int fz = GetActorFloorZ(0) >> 16, n = 0;
+	if (nxS[NX_CUTP + p]) if (t - nxS[NX_CUTT + p] <= NW_CUT_GAP) if (nw_abs(fz - ((nxS[NX_CUTZ + p] & 0xFFFF) - 0x8000)) <= 2)
+		if (nw_cut_at(p, x, y)) n = nxS[NX_CUTZ + p] >> 16;
+	if (!n) nxS[NX_CUTP + p] = (((x >> 16) - NV_X0) << 16) | (((y >> 16) - NV_Y0) & 0xFFFF);
+	n++;
+	nxS[NX_CUTZ + p] = (n << 16) | (fz + 0x8000);
+	nxS[NX_CUTT + p] = t;
+	if (n < NW_CUT_N) return 0;
+	Log(s:"NVCUTX ", d:t, s:" p", d:p, s:" cell ", d:c, s:" feet ", d:fz, s:" cell z ", d:nvZ[c]);
+	nw_end(p, 3, "NVFAIL cutoff");
+	return 1;
+}
+
+// The cell nearest to a body that stands on ground without data: at its height, in the 5 x 5 columns round it.
+function int nw_nearest (int x, int y, int z, int skip)
+{
+	int gx0 = ((x >> 16) - NV_X0) / 64, gy0 = ((y >> 16) - NV_Y0) / 64, zf = (z >> 16) + 16;
+	int best = -1, bd = 0x7FFFFFFF;
+	for (int j = -2; j <= 2; j++)
+	{
+		for (int i = -2; i <= 2; i++)
+		{
+			int n = nv_column(gx0 + i, gy0 + j, zf);
+			if (n < 0 || n == skip) continue;
+			if (nw_abs(nvZ[n] - (zf - 16)) > 24) continue;
+			int d = VectorLength((nv_cx(n) << 16) - x, (nv_cy(n) << 16) - y);
+			if (d < bd) { bd = d; best = n; }
+		}
+	}
+	return best;
+}
+
+// Keeps a body that is not walking (an idle bot, a human player) in the list of the cell it stands in.
+function void nw_stand (int p, int x, int y, int z)
+{
+	int col = (((x >> 16) - NV_X0) >> 6) + (((y >> 16) - NV_Y0) >> 6) * NV_W;
+	if (col == nwCol[p] && nw_abs((z >> 16) - nwColZ[p]) <= 8) return;
+	nwCol[p] = col; nwColZ[p] = z >> 16;
+	int c = nv_stand(x, y, z);
+	if (c + 1 == nwIn[p]) return;
+	if (c < 0) nw_occ_out(p);
+	else { nw_occ_in(p, c); nwCell[p] = c; }
+}
+
+// Once a tic, from whichever bot thinks first: the places of the human players in 8 of the 64 player slots, so a
+// walker finds a human as a body in its cell. Changes the activator: call it when the bot's own work is done.
+function void nw_track (void)
+{
+	int t = Timer();
+	if (nwTrackT == t) return;
+	nwTrackT = t;
+	for (int i = 0; i < 8; i++)
+	{
+		int h = nwTrackP;
+		nwTrackP = (h + 1) % NW_MAXP;
+		if (!PlayerInGame(h)) { if (nwIn[h]) nw_occ_out(h); continue; }
+		// A bot reports itself (nw_think) while it walks; one that does not (a seeker standing sentry or camping, a hider
+		// bot) is looked at here as a player is. Before, it was nobody to the walkers: a Tactician on sentry in
+		// TARNHILL's corridor at door line 4408 held the Berserker 56 s, who took him for a wall (NVWIDEBAD, acc18-s4t).
+		// (its own report is at most 2 tics old; a place set here lies 9 tics ahead)
+		if (PlayerIsBot(h)) if (nwPT[h] <= t) if (t - nwPT[h] <= 2) continue;
+		int gone = PlayerIsSpectator(h);
+		if (!gone) gone = !SetActivatorToPlayer(h);
+		if (!gone) gone = GetActorProperty(0, APROP_Health) <= 0;
+		if (gone) { if (nwIn[h]) nw_occ_out(h); continue; }
+		nwPX[h] = GetActorX(0); nwPY[h] = GetActorY(0); nwPZ[h] = GetActorZ(0);
+		nwVX[h] = GetActorVelX(0); nwVY[h] = GetActorVelY(0);
+		nwUX[h] = 0; nwUY[h] = 0;
+		nwPT[h] = t + 9;                                    // seen again in 8 tics (9: not taken for a bot's own report)
+		nwMode[h] = 0;
+		nwCol[h] = -1;
+		nw_stand(h, nwPX[h], nwPY[h], nwPZ[h]);
+	}
+}
+
+// The nearest other body ahead of bot p in its cell ca, the next one cb and (far: 1) the three after along the route,
+// seen along the route's direction there (unit vector ux, uy): its player number or -1. Leaves its distance ahead in
+// nwBd and its place to the right of the bot, across the route, in nwBl (units).
+function int nw_front (int p, int ca, int cb, int far, int x, int y, int z, int ux, int uy, int t)
+{
+	int best = -1;
+	nwBd = NW_NEAR; nwBl = 0;
+	for (int k = 0; k < 5; k++)
+	{
+		int cell = ca;
+		if (k == 1) { cell = cb; if (cb == ca) continue; }
+		else if (k)
+		{
+			if (!far) break;
+			if (k == 2) cell = nwN2[p];
+			else if (k == 3) cell = nwN3[p];
+			else cell = nwN4[p];
+			if (cell < 0) break;            // no cell after a missing one either
+		}
+		int q = nvOcc[cell] - 1, i = NW_MAXP;
+		while (q >= 0)
+		{
+			// (the tests one inside the other: acc's && works out both sides every time)
+			if (q != p) if (t - nwPT[q] <= NW_STALE)
+			{
+				int dz = nwPZ[q] - z;
+				if (dz < 64.0) if (dz > -64.0)
+				{
+					int dx = (nwPX[q] - x) >> 16, dy = (nwPY[q] - y) >> 16;
+					int d = (dx * ux + dy * uy) >> 16;
+					if (d > -8) if (d < nwBd)
+					{
+						int l = (dx * uy - dy * ux) >> 16;
+						if (l < 60) if (l > -60) { best = q; nwBd = d; nwBl = l; }
+					}
+				}
+			}
+			q = nwOccNext[q] - 1;
+			if (!--i) break;                // (a list is never longer than the players)
+		}
+	}
+	return best;
+}
+
+// A cell beside c where bot p can stand to let bot q by: joined to c by plain ground both ways, with no body in it,
+// no ledge, not where q is or goes, and not nearer to q than c is. -1: no such cell here (a passage one body wide).
+function int nw_side (int p, int c, int q)
+{
+	int qc = nwCell[q], qn = nwNext[q], qv = -1;
+	if (nwMode[q] == 1 && c != nwGoal[q])
+	{
+		nxS[NX_FOR] = q + 1;
+		int qd = nv_dir(c, nwGoal[q]);                  // where q goes on from c
+		nxS[NX_FOR] = 0;
+		if (qd >= 0) qv = nv_nbr(c, qd);
+	}
+	int own = VectorLength((nv_cx(c) << 16) - nwPX[q], (nv_cy(c) << 16) - nwPY[q]) - 24.0;
+	int best = -1, bd = 0;
+	for (int d = 0; d < 8; d++)
+	{
+		if (!nw_easy(nv_kind(c, d))) continue;
+		int n = nv_nbr(c, d);
+		if (n < 0 || n == qc || n == qn || n == qv) continue;
+		if (nvOcc[n] || !nw_easy(nv_kind(n, (d + 4) & 7))) continue;
+		if (nv_flags(n) & (NW_F_LIFT | NW_F_DAMAGE | NW_F_AVOID)) continue;
+		// less than a body and a half from c: standing there is standing in the way (a passage two cells wide)
+		int sdx = nv_cx(n) - nv_cx(c), sdy = nv_cy(n) - nv_cy(c);
+		if (sdx * sdx + sdy * sdy < 56 * 56) continue;
+		int lz = nvLink[n] ^ (0x11111111 * NW_DROP);        // a ledge (a drop among its links)
+		if ((lz - 0x11111111) & ~lz & 0x88888888) continue;
+		int dq = VectorLength((nv_cx(n) << 16) - nwPX[q], (nv_cy(n) << 16) - nwPY[q]);
+		if (dq >= own && dq > bd) { bd = dq; best = n; }
+	}
+	return best;
+}
+
+// A way round a body that stands in the route: a neighbour of c other than the next cell n1, nearest the wanted
+// direction (the right one first), from which the route goes on without coming straight back. -1: none.
+function int nw_detour (int p, int c, int n1, int g)
+{
+	for (int pass = 0; pass < 2; pass++)
+	{
+		for (int i = 1; i <= 3; i++)
+		{
+			for (int s = 1; s >= -1; s -= 2)
+			{
+				int d = (nwDir[p] - s * i) & 7;
+				if (!nw_easy(nv_kind(c, d))) continue;
+				int n = nv_nbr(c, d);
+				if (n < 0 || n == n1) continue;
+				if (nvOcc[n] || (nv_flags(n) & (NW_F_LIFT | NW_F_DAMAGE | NW_F_AVOID))) continue;
+				if (n == g) return n;
+				int d2 = nv_dir(n, g);
+				if (d2 < 0) continue;
+				int m = nv_nbr(n, d2);
+				if (m == c || (m == n1 && !pass)) continue;
+				return n;
+			}
+		}
+	}
+	return -1;
+}
+
+// Another way down from cell c toward goal g: the direction of a drop link (not skip) whose lower cell has a route to
+// g, the straight ones before the diagonal ones. -1: none.
+function int nw_drop_alt (int c, int skip, int g)
+{
+	for (int i = 0; i < 8; i++)
+	{
+		int d = i * 2;
+		if (i >= 4) d = (i - 4) * 2 + 1;
+		if (d == skip) continue;
+		if (nv_kind(c, d) != NW_DROP) continue;
+		int n = nv_nbr(c, d);
+		if (n < 0) continue;
+		if (n == g) return d;
+		if (nv_dir(n, g) >= 0) return d;
+	}
+	return -1;
+}
+
+// Bot p, standing idle, is in the way of walking bot q: it walks on along q's route to the first cell with room
+// beside it (its own cell first, 8 cells at most) and stands there. To whoever asks for its state (op 4) it stays
+// what it was: this walk is not one it was sent on.
+function void nw_way (int p, int q)
+{
+	if (nwMode[q] != 1) return;
+	int cc = nwCell[p], g = nwGoal[q], s = -1;
+	if (cc < 0) return;
+	for (int i = 0; i < 8; i++)
+	{
+		s = nw_side(p, cc, q);
+		if (s >= 0) break;
+		if (cc == g) break;
+		nxS[NX_FOR] = q + 1;
+		int d = nv_dir(cc, g);
+		nxS[NX_FOR] = 0;
+		if (d < 0) break;
+		if (!nw_easy(nv_kind(cc, d))) break;
+		cc = nv_nbr(cc, d);
+		if (cc < 0) break;
+	}
+	if (s < 0) return;
+	int was = nwMode[p];
+	if (!nw_go(p, s)) return;
+	nwWay[p] = was + 1;
+	nw_log("NVWAY", p, s);
+}
+
+// The nearest other body within 44 units of bot p, wherever it is: in p's cell or one of the eight round it. -1: none.
+function int nw_beside (int p, int c, int x, int y, int z, int t)
+{
+	int best = -1, bd = 44;
+	for (int d = -1; d < 8; d++)
+	{
+		int cell = c;
+		if (d >= 0) cell = nv_nbr(c, d);
+		if (cell < 0) continue;
+		int q = nvOcc[cell] - 1, i = NW_MAXP;
+		while (q >= 0)
+		{
+			if (q != p) if (t - nwPT[q] <= NW_STALE) if (nw_abs(nwPZ[q] - z) < 64.0)
+			{
+				int dd = VectorLength(nwPX[q] - x, nwPY[q] - y) >> 16;
+				if (dd < bd) { bd = dd; best = q; }
+			}
+			q = nwOccNext[q] - 1;
+			if (!--i) break;
+		}
+	}
+	return best;
+}
+
+function void nw_crumb (int p, int x, int y)
+{
+	int h = nwCrH[p];
+	nwCrX[p * NW_CRUMBS + h] = x; nwCrY[p * NW_CRUMBS + h] = y;
+	nwCrH[p] = (h + 1) % NW_CRUMBS;
+	if (nwCrN[p] < NW_CRUMBS) nwCrN[p]++;
+}
+
+// Bot p starts walking back the way it came, n crumbs at most.
+function void nw_back (int p, int n, str why)
+{
+	nwAct[p] = 1; nwBackN[p] = n; nwActT[p] = Timer();
+	nw_log(why, p, nwCell[p]);
+}
+
+// Bot p gives way to bot q: to a cell beside its own when there is one, else back the way it came until there is.
+function void nw_yield (int p, int q, int c)
+{
+	nwYield[p] = q + 1;
+	nwYieldN[p]++;
+	nwBlock[p] = 0;
+	nwActT[p] = Timer();
+	int s = nw_side(p, c, q);
+	if (s >= 0) { nwAct[p] = 2; nwVia[p] = s; nwFresh[p] = 1; nw_log("NVASIDE", p, s); }
+	else { nwAct[p] = 1; nwBackN[p] = NW_CRUMBS; nw_log("NVYIELD", p, c); }
+}
+
+// Bot p stands against body b and cannot pass. Who gives way: head-on, the one nearer to a place where two can pass
+// backs off to it (the higher player number of two alike), unless it has found no room to (then the other one
+// does); a bot going the same way is queued behind;
+// a body that only stands there (an idle bot, a human player) is gone round, by its other side, then by another cell.
+// Returns the speed p may use now (0: wait), or -1 when it has given the destination up.
+function int nw_blocked (int p, int b, int c, int n1, int t)
+{
+	if (nwBlock[p] > NW_BLOCK_FAIL) { nw_end(p, 3, "NVFAIL blocked"); return -1; }
+	// A knot (three or more bots, each waiting on another) never ends by waiting. What a person does there: a step
+	// to the side with a push, then a few steps back the way he came and a new try. Not all at the same tic.
+	int im = nwBlock[p] - NW_KNOT - (p & 3) * 12;
+	if (im == 0 || im == 90) { nwSide[p] = 10; nwSideKey[p] = 0; if (im) nwSideKey[p] = NW_K_LEFT; }
+	if (im == 45) if (nwCrN[p] > 1)
+	{
+		// (each such retreat counts like three stuck checks: a knot that does not come apart is given up in the end)
+		nwStall[p] += 3;
+		if (nwStall[p] >= NW_GIVEUP) { nw_end(p, 3, "NVFAIL blocked"); return -1; }
+		nwBlock[p] = 0;
+		nw_back(p, 3, "NVBACK");
+		return 0;
+	}
+	int walking = 0;
+	if (nwMode[b] == 1 && t - nwPT[b] <= NW_STALE) walking = 1;
+	int bi = FixedMul(nwUX[b], nwUX[p]) + FixedMul(nwUY[b], nwUY[p]);     // 1 the same way, -1 head-on, 0 standing
+	if (walking && bi < -0.3)
+	{
+		// head-on: both step to the right first, as people do; where that does not get them past each other, one backs off
+		if (nwBlock[p] < NW_SHUFFLE)
+		{
+			if (nwSide[p] <= 0 && !nwEdge[p]) { nwSide[p] = 4; nwSideKey[p] = 0; }
+			return 0;
+		}
+		int cantp = 0, cantb = 0;
+		if (nwCant[p] && t - nwCant[p] < NW_CANT) cantp = 1;
+		if (nwCant[b] && t - nwCant[b] < NW_CANT) cantb = 1;
+		// the one with the shorter way back to a place where two can pass; of two alike, the higher player number
+		int mine = p > b;
+		if (nwNarrow[p] != nwNarrow[b]) mine = nwNarrow[p] < nwNarrow[b];
+		if (nwYield[b] && nwAct[b] == 1 && nwYield[b] - 1 != p) nw_yield(p, nwYield[b] - 1, c);    // b backs off before another: with it
+		else if (!cantp && (mine || cantb) && nwYield[b] - 1 != p) nw_yield(p, b, c);
+		return 0;
+	}
+	if (walking && bi > 0.3)
+	{
+		// a queue: behind the one in front. Two abreast each see the other in front: the lower player number goes on
+		if (nwBd < 10 && p < b) return 100;
+		return 0;
+	}
+	if (walking)
+	{
+		if (p > b && nwBlock[p] < NW_WAIT_MAX) return 0;    // crossing ways: after you
+		return 100;
+	}
+	// a bot that only stands there is asked to make way (nw_way); a human player cannot be
+	if (nwBlock[p] == 20) if (nwMode[b] != 1) if (PlayerIsBot(b)) nwAsk[b] = p + 1;
+	if (nwBlock[p] == 25 || nwBlock[p] == 110) nwRoundS[p] = !nwRoundS[p];
+	if (nwBlock[p] == 55 || nwBlock[p] == 150)
+	{
+		int via = nw_detour(p, c, n1, nwGoal[p]);
+		if (via >= 0)
+		{
+			// round the same body from the same cell for the third time: there is no way past it
+			if (c == nwRoundC[p]) nwRoundK[p]++;
+			else { nwRoundC[p] = c; nwRoundK[p] = 1; }
+			if (nwRoundK[p] >= 3) { nw_end(p, 3, "NVFAIL blocked"); return -1; }
+			nwAct[p] = 2; nwVia[p] = via; nwYield[p] = 0; nwActT[p] = t; nwFresh[p] = 1;
+			nw_log("NVROUND", p, via);
+		}
+	}
+	return 100;
+}
+
+// May a bot at (x, y) press use at a door or lift now? Not within NW_USE_GAP tics of anybody's use at the same place:
+// use toggles a Duke door and reverses a raising door, so bots pressing in turn keep it shut.
+function int nw_use_ok (int x, int y, int t)
+{
+	for (int i = 0; i < 8; i++)
+	{
+		if (!nwUseAt[i] || t - nwUseAt[i] >= NW_USE_GAP) continue;
+		if (VectorLength(x - nwUseX[i], y - nwUseY[i]) < NW_USE_NEAR) return 0;
+	}
+	return 1;
+}
+
+function void nw_use_mark (int x, int y, int t)
+{
+	nwUseX[nwUseH] = x; nwUseY[nwUseH] = y; nwUseAt[nwUseH] = t;
+	nwUseH = (nwUseH + 1) & 7;
+}
+
+// The keys that push bot p along (fx, fy) (map directions, length 1.0 = a full run) while it looks along angle a.
+// A key is pressed fully or not at all, as a player's are, and the rest is owed to the next tic: a class's walk
+// speed (Player.ForwardMove's first value, 0.25 of the run for the Illusionist) never comes into it.
+function int nw_keys (int p, int fx, int fy, int a)
+{
+	int fl = VectorLength(fx, fy);
+	if (fl > 1.0) { fx = FixedDiv(fx, fl); fy = FixedDiv(fy, fl); }
+	int ca = cos(a), sa = sin(a);
+	int f = nwAccF[p] + ((FixedMul(fx, ca) + FixedMul(fy, sa)) * 100 >> 16);
+	int s = nwAccS[p] + ((FixedMul(fx, sa) - FixedMul(fy, ca)) * 100 >> 16);
+	int keys = 0;
+	if (f >= 50) { keys = 100; f -= 100; }
+	else if (f <= -50) { keys = 100 | NW_K_BACK; f += 100; }
+	if (s >= NW_SIDE_KEY / 2) { keys |= NW_SIDE_KEY << 8; s -= NW_SIDE_KEY; }
+	else if (s <= -NW_SIDE_KEY / 2) { keys |= (NW_SIDE_KEY << 8) | NW_K_LEFT; s += NW_SIDE_KEY; }
+	// (the push is at most 1.0 long: f and s stay within 150 of 0 here and within 50 after the keys)
+	nwAccF[p] = f; nwAccS[p] = s;
+	return keys;
+}
+
+// Moves the bot one tic toward its goal. Returns the keys.
+//
+// Steering: the route is a line from the bot's cell point through the next cell's point to the one after. The bot
+// pushes toward an aim point NW_LOOK ahead of itself on that line with the forward, back and strafe keys together,
+// whichever way it looks, and against its own sideways drift; its view eases round to the way it goes. So it holds
+// the line the data was tested on (a body of radius 24 along each link) and does not overshoot a turn.
+function int nw_think (void)
+{
+	int p = PlayerNumber();
+	if (p < 0 || p >= NW_MAXP) return 0;
+	int x = GetActorX(0), y = GetActorY(0), z = GetActorZ(0), t = Timer();
+	int vx = GetActorVelX(0), vy = GetActorVelY(0);
+	nwPX[p] = x; nwPY[p] = y; nwPZ[p] = z; nwPT[p] = t;
+	nwVX[p] = vx; nwVY[p] = vy;
+	if (nwMode[p] != 1)
+	{
+		// not walking: stands still (no coasting on over a ledge) and stays a body the walkers go round
+		nw_stand(p, x, y, z);
+		nwUX[p] = 0; nwUY[p] = 0;
+		if (nwAsk[p]) { int aq = nwAsk[p] - 1; nwAsk[p] = 0; nw_way(p, aq); }
+		if (nw_abs(vx) + nw_abs(vy) < 0.5) return 0;
+		return nw_keys(p, -vx / 4, -vy / 4, GetActorAngle(0));
+	}
+	if (nwCoast[p])
+	{
+		// a plain stretch (ground links, nobody near) is steered every second tic, and every fourth where the way
+		// goes straight on at the next cell: this tic repeats the push
+		nwCoast[p]--; nwDt[p]++;
+		int ca = GetActorAngle(0);
+		if (nwTurn2[p])
+		{
+			ca = (ca + nwTurn2[p]) & 0xFFFF;
+			SetActorAngle(0, ca);
+			nwTurn2[p] -= FixedMul(nwTurn2[p], NW_TURN_EASE);
+		}
+		return nw_keys(p, nwFX[p], nwFY[p], ca);
+	}
+	int col = (((x >> 16) - NV_X0) >> 6) + (((y >> 16) - NV_Y0) >> 6) * NV_W;
+	int c = nwCell[p];
+	// At the next cell's point the body is in that cell, whichever column it stands in: a point on its column's corner
+	// is reached from the other three, and the odd-cell rule keeps a third column's cell on the step's line out. A
+	// Berserker stood 68 s on TARNHILL's lift 681 at cell 4663's point (2304, 6528) in cells 4599 / 4601 / 4661's
+	// columns and never in its own (2026-12-10).
+	int nx = nwNext[p], atn = 0;
+	if (nx >= 0) if (nx != c) if (nw_abs((x >> 16) - nv_cx(nx)) <= NW_AT_NEXT) if (nw_abs((y >> 16) - nv_cy(nx)) <= NW_AT_NEXT)
+		if (nw_abs((z >> 16) - nvZ[nx]) <= 16) atn = 1;
+	if (col != nwCol[p] || nw_abs((z >> 16) - nwColZ[p]) > 8 || nwOdd[p] || atn)
+	{
+		// (in the next cell's column at its height: that cell, without a search of the column)
+		int loc = -1;
+		if (atn) loc = nx;
+		else if (col == nwNCol[p]) if (nw_abs((z >> 16) - nvZ[nwNext[p]]) <= 16) loc = nwNext[p];
+		if (loc < 0) loc = nv_stand(x, y, z);
+		// (a column split by a line, the body on the far side of it from the cell's point: the cell of its own side)
+		if (nxS[NX_SPLITC + p]) { if (loc == nxS[NX_SPLITC + p] - 1) loc = nxS[NX_SPLITN + p] - 1; else if (loc >= 0) nxS[NX_SPLITC + p] = 0; }
+		if (loc < 0) loc = nl_on_lift(p, col, x, y, z);     // on a lift that is away from its cells' height, or before it
+		nwCol[p] = col; nwColZ[p] = z >> 16;
+		if (loc < 0) { nwOff[p] = z <= GetActorFloorZ(0); nwOdd[p] = 0; }
+		else
+		{
+			nwOff[p] = 0;
+			// a cell that is neither its own nor the route's next one (a corner clipped, a push) counts once the body stays in it
+			// (4 tics). On the step's own line it never counts: a diagonal step crosses the corner of a third column, and
+			// a bot slowed there (waiting at a door, turning) was put in that cell, sent back from it by the tables and came
+			// again for good (TARNHILL 488 -> 572 via 489 at a door, 265 s and 179 s; 6216 -> 6137 via 6138, 120 s; 2026-12-10)
+			int ox = (x >> 16) - nwCX[p], oy = (y >> 16) - nwCY[p], sl0 = nwSegL[p];
+			if (sl0 < 1) sl0 = 1;
+			int oal = (ox * nwSX[p] + oy * nwSY[p]) / sl0;
+			int onway = 0;
+			if (oal > -16) if (oal < sl0 + 16) if (nw_abs(ox * nwSY[p] - oy * nwSX[p]) / sl0 < NW_ODD_LINE) onway = 1;
+			if (loc != c && loc != nwNext[p] && nwAct[p] == 0 && nw_abs(nvZ[loc] - nvZ[c]) <= 40 && !(nwStr[p] && loc == nwN2[p]))
+			{
+				if (onway) nwOdd[p] = 1;            // (1: the column is looked at again next tic)
+				else if (nwOdd[p] < 4) nwOdd[p]++;
+				// (a wide body: not a cell no way he fits leads on from. Put on TARNHILL's cell 1306 and sent on via 1307
+				// (nw_go), the Berserker was still in 1306's column 4 tics later, was given that cell back and the walk
+				// ended NVFAIL noroute, r10-bsk)
+				else if (nxS[NX_WIDE + p]) { if (loc == nwGoal[p] || nv_dir(loc, nwGoal[p]) >= 0) { c = loc; nwOdd[p] = 0; } else nwOdd[p] = 1; }
+				else { c = loc; nwOdd[p] = 0; }
+			}
+			else { c = loc; nwOdd[p] = 0; }
+		}
+	}
+	if (nwOff[p]) nwOffT[p]++;
+	else { nwOffT[p] = 0; nwOnX[p] = x; nwOnY[p] = y; }
+	if (c < 0) { nw_end(p, 3, "NVFAIL nocell"); return 0; }
+	int old = nwCell[p];
+	if (c != old || nwIn[p] != c + 1)
+	{
+		if (c != old) nxS[NX_LWAIT + p] = 0;
+		if (c != old && old >= 0)
+		{
+			// a fall: the body is more than 40 below the cell left, and not by the drop link it meant to take, nor down a
+			// stair into the cell after next by two plain steps (the look-ahead cuts the stair's turn: TARNHILL's stair at
+			// (3340, 4620), 1429 -> 1649, 64 down in 16-unit steps, counted as a fall in acc15-s8t and -s8p)
+			if ((z >> 16) < nvZ[old] - 40 && nvZ[c] < nvZ[old] - 40 && !(nwK1[p] == NW_DROP && nwNext[p] == c)
+				&& !nxS[NX_TELE + p] && !(nv_flags(old) & NW_F_LIFT) && !(c == nwN2[p] && nw_easy(nwK1[p])))
+			{
+				nwFallN[p]++;
+				nw_log("NVFALL", p, c);
+			}
+			if (nvZ[c] < nvZ[old] - 24) nwCrN[p] = 0;        // down a drop: no walking back up it
+			// A drop that did not let the body down: it stands in another cell up here (the data took a ledge wide
+			// enough for this body for open air). Another drop is taken, from here or from the cell before; a
+			// third such drop in one walk and the destination is given up, or the tables would send it round for good.
+			if (nwK1[p] == NW_DROP) if (nwAct[p] == 0) if (nwNext[p] >= 0) if (c != nwNext[p]) if (nvZ[c] > nvZ[nwNext[p]] + 40)
+			{
+				nwBadN[p]++;
+				nw_log("NVNODROP", p, old);
+				if (nwBadN[p] >= 3) { nw_end(p, 3, "NVFAIL nodrop"); return 0; }
+				int alt = nw_drop_alt(c, -1, nwGoal[p]);
+				if (alt >= 0) { nwForceC[p] = c; nwForceD[p] = alt; }
+				else
+				{
+					alt = nw_drop_alt(old, nwDir[p], nwGoal[p]);
+					if (alt >= 0) { nwForceC[p] = old; nwForceD[p] = alt; }
+				}
+			}
+		}
+		nwEX[p] = 0; nwEY[p] = 0;
+		if (c != old && old >= 0 && c == nwNext[p])
+		{
+			nwEX[p] = nv_cx(c) - nv_cx(old); nwEY[p] = nv_cy(c) - nv_cy(old);
+		}
+		if (c == nwNext[p] && nwAct[p] == 0) nwStall[p] = 0;     // a step of the route done
+		nw_occ_in(p, c);
+		nwCell[p] = c;
+		nwFresh[p] = 2;         // 2: a new cell (1: only work the step out again)
+		nwPast[p] = 0;
+		if (nwAct[p] == 0) nw_crumb(p, x, y);
+		if (nwAct[p] == 1 && nwYield[p])
+		{
+			// backing off before another bot: is there room to stand aside here?
+			int ys = nw_side(p, c, nwYield[p] - 1);
+			if (ys >= 0) { nwAct[p] = 2; nwVia[p] = ys; nwActT[p] = t; nw_log("NVASIDE", p, ys); }
+		}
+	}
+	if (ng_changed(p)) nl_fresh(p);          // a gate has moved (the gates section): the step is worked out again
+	int g = nwGoal[p];
+	int xvia = nl_via(p, c, x, y);           // a switch to use first, a teleporter to walk into (the links section)
+	if (xvia == -2) return nl_keys(p);
+	if (xvia >= 0) g = xvia;
+	// At the goal also when the body stands at its point but is placed in the next column: a point on its column's
+	// edge (a fine point at offset 0) is reached from that side only (TARNHILL cell 291, a 100 s orbit, 2026-12-09).
+	int atg = c == g;
+	if (!atg)
+		if (g == nwGoal[p])
+			if (nw_abs((z >> 16) - nvZ[g]) < 24) atg = 1;
+	if (atg && nwAct[p] == 0)
+	{
+		// A goal beside a drop (a drop link, or a brink) is arrived at only once the body has all but stopped: let go
+		// at a walk it coasts on past the point. Seekers came to rest 14 units past TARNHILL's cell 200, on a ledge 16
+		// wide, and the next walk's first step put them over its edge onto a lip with no way back (2026-12-10).
+		// It also stands on the point itself: stopped against the ledge's back wall it rested 13 units off it.
+		int arrv = 6.0, arrd = NW_ARRIVE;
+		int gz = nvLink[g] ^ (0x11111111 * NW_DROP);
+		if (((gz - 0x11111111) & ~gz & 0x88888888) || (nvStorey[g] & NW_S_BRINK)) { arrv = NW_V_SETTLE; arrd = NW_AT_SETTLE; }
+		if (VectorLength((nv_cx(g) << 16) - x, (nv_cy(g) << 16) - y) < arrd && nw_abs(vx) + nw_abs(vy) < arrv)
+		{
+			nw_end(p, 2, "NVARRIVE");
+			return nw_keys(p, -vx / 4, -vy / 4, GetActorAngle(0));
+		}
+	}
+	if (t - nwT0[p] > NW_TIMEOUT) { nw_end(p, 3, "NVFAIL timeout"); return 0; }
+
+	// the next step is worked out once per cell (two table lookups), and the one after it for the look ahead
+	if (nwFresh[p])
+	{
+		// a ledge: a cell with a drop beside it is crossed with care (a short look ahead, no stepping aside, slower)
+		// (the eight link kinds are four bits each of one number: a drop among them is a nibble that is 0 once
+		// the drop's number is taken out; the ground links, kinds 1 and 2, are counted by one bit each)
+		int lk = nvLink[c];
+		int lz = lk ^ (0x11111111 * NW_DROP);
+		nwEdge[p] = ((lz - 0x11111111) & ~lz & 0x88888888) != 0;
+		if (nvStorey[c] & NW_S_BRINK) nwEdge[p] = 1;      // (a drop the data has no cells below: a pit)
+		int le = (lk ^ (lk >> 1)) & ~(lk >> 2) & ~(lk >> 3) & 0x11111111;
+		int ways = ((le * 0x11111111) >> 28) & 15;
+		if (nwFresh[p] == 2)
+		{
+			if (ways > 2) nwNarrow[p] = 0;
+			else nwNarrow[p]++;
+		}
+		nwFresh[p] = 0;
+		nwN2[p] = -1; nwN3[p] = -1; nwN4[p] = -1;
+		nwVlim[p] = 0;
+		nwStr[p] = 0;
+		if (nwAct[p] == 2 && c == nwVia[p] && !nwYield[p]) nwAct[p] = 0;       // round the body: on by the tables again
+		if (nwAct[p] == 2) { nwNext[p] = nwVia[p]; nwK1[p] = NW_WALK; }         // to the cell beside the route
+		else if (c == g) { nwNext[p] = g; nwK1[p] = NW_WALK; }     // in the goal cell: walk to its point
+		else
+		{
+			// (the tables were asked for this cell when it was the next one)
+			int d = nwD2[p];
+			if (nwD2C[p] != c) d = nv_dir(c, g);
+			nwD2C[p] = -1;
+			if (d < 0) { nw_end(p, 3, "NVFAIL noroute"); return 0; }
+			if (c == nwForceC[p]) d = nwForceD[p];
+			nwDir[p] = d;
+			nwNext[p] = nv_nbr(c, d);
+			nwK1[p] = nv_kind(c, d);
+			nxS[NX_REC + p] = 0;
+			if (nwK1[p] >= NW_SWITCH) nxS[NX_REC + p] = nl_find(c, d) + 1;
+			nwNext[p] = nl_next(p, nwNext[p]);
+			if (nwNext[p] < 0) { nw_end(p, 3, "NVFAIL nolink"); return 0; }
+			if (nw_easy(nwK1[p])) if (nwNext[p] != g)
+			{
+				int d2 = nv_dir(nwNext[p], g);
+				nwD2C[p] = nwNext[p]; nwD2[p] = d2;
+				if (d2 >= 0)
+				{
+					// a turn at a cell with a drop beside it (the top of a stair, a walkway's corner) is come to at
+					// a walk: at a run the body is carried on past the point and over the edge
+					int lv = nvLink[nwNext[p]] ^ (0x11111111 * NW_DROP);    // a drop among its eight links: a nibble that is 0 here
+					int led = (lv - 0x11111111) & ~lv & 0x88888888;
+					if (nvStorey[nwNext[p]] & NW_S_BRINK) led = 1;
+					if (d2 != d) { if (led) nwVlim[p] = NW_V_LEDGE; }
+					else if (!led) nwStr[p] = 1;        // straight on there, and no ledge: a straight stretch
+					if (!nwEdge[p])
+					{
+						if (nw_easy(nv_kind(nwNext[p], d2))) nwN2[p] = nv_nbr(nwNext[p], d2);
+						// straight on from there, two cells more: only to see a body come in time
+						// (acc's && works out both sides: a cell that is not there is never used as an index)
+						if (nwN2[p] >= 0) { if (nw_easy(nv_kind(nwN2[p], d2))) nwN3[p] = nv_nbr(nwN2[p], d2); }
+						if (nwN3[p] >= 0) { if (nw_easy(nv_kind(nwN3[p], d2))) nwN4[p] = nv_nbr(nwN3[p], d2); }
+					}
+					if (nwN2[p] < 0) nwStr[p] = 0;
+				}
+			}
+		}
+		// Crouched on a cell with room for a crouched body only, toward one, or along a link under a low roof.
+		// (nwDir is this step's table direction only on a step from the tables; the cells' own bits hold anyway)
+		int cs = nvStorey[c], ns = nvStorey[nwNext[p]], cr = (cs | ns) & NW_S_CROUCH, nar = 0;
+		if (nwAct[p] == 0) if (c != g)
+		{
+			if (cs & NW_S_NARROW) nar = (cs >> (16 + nwDir[p])) & 1;
+			else cr |= (cs >> (16 + nwDir[p])) & 1;
+		}
+		nxS[NX_CROUCH + p] = 0;
+		if (cr)
+		{
+			nxS[NX_CROUCH + p] = NW_K_CROUCH;
+			// a way the data found for a radius-16 body only: the Berserker does not fit it
+			if ((cs | ns) & NW_S_SMALL) if (GetActorProperty(0, APROP_Radius) > 16.0) { nw_end(p, 3, "NVFAIL crouch"); return 0; }
+		}
+		// a narrow way (a doorway a radius-16 body passes standing): the Berserker does not fit it either
+		if (nar) if (GetActorProperty(0, APROP_Radius) > 16.0) { nw_end(p, 3, "NVFAIL narrow"); return 0; }
+		nwCX[p] = nv_cx(c); nwCY[p] = nv_cy(c);
+		nwNCol[p] = ((nv_cx(nwNext[p]) - NV_X0) >> 6) + ((nv_cy(nwNext[p]) - NV_Y0) >> 6) * NV_W;
+		nwSX[p] = nv_cx(nwNext[p]) - nwCX[p]; nwSY[p] = nv_cy(nwNext[p]) - nwCY[p];
+		nwSegL[p] = VectorLength(nwSX[p] << 16, nwSY[p] << 16) >> 16;
+		if (nwSegL[p] < 1) nwSegL[p] = 1;
+		nwRX[p] = (nwSX[p] << 16) / nwSegL[p]; nwRY[p] = (nwSY[p] << 16) / nwSegL[p];
+		// what this cell's step asks for, worked out here once: the link kinds' block below (any link that is not
+		// plain ground, any flag on either cell), care (a ledge, or such a link), or neither (a plain stretch)
+		nwKindC[p] = !nw_easy(nwK1[p]) | nv_flags(c) | nv_flags(nwNext[p]);
+		nwCare[p] = !nw_easy(nwK1[p]) | nwEdge[p];
+		nwPlainC[p] = 0;
+		if (!nwKindC[p]) if (!nwEdge[p]) if (nwNext[p] != g) if (nwNext[p] != c) nwPlainC[p] = 1;
+		nwSeg2L[p] = 1;
+		if (nwN2[p] >= 0)
+		{
+			nwSeg2L[p] = VectorLength((nv_cx(nwN2[p]) - nv_cx(nwNext[p])) << 16, (nv_cy(nwN2[p]) - nv_cy(nwNext[p])) << 16) >> 16;
+			if (nwSeg2L[p] < 1) nwSeg2L[p] = 1;
+		}
+	}
+	// Held up while it stands a step above its cell's floor, it crouches: the body rests on a ledge beside the cell's
+	// point (the data keeps floors within a step in one cell), and a class 64 high cannot leave it upright under a lower
+	// roof. A Terminator stood 54 s on the edge of TARNHILL's strip 177 (f 168) beside sector 334 (c 224) (2026-12-10).
+	// (not in water: there crouch swims down, and a seeker swimming up out of DEATHROW's harbour to a bank 362 above the
+	// bottom sank back each time it was held up under the bank's edge, 30 s, h4-deathrow-after-0, 2026-12-11)
+	if (nwStuckRun[p] | nwRecent[p] | nwSide[p]) if ((z >> 16) - nvZ[c] >= 16) if (!((nv_flags(c) | nv_flags(nwNext[p])) & NW_F_WATER)) nxS[NX_CROUCH + p] = NW_K_CROUCH;
+	int n1 = nwNext[p], k1 = nwK1[p];
+	int n1x = nwCX[p] + nwSX[p], n1y = nwCY[p] + nwSY[p];
+	int plain = nwPlainC[p];
+	if (nwAct[p] | nwOff[p] | nwStuckRun[p] | nwRecent[p] | nwSide[p] | nwYield[p]) plain = 0;
+	int dn1 = VectorLength((n1x << 16) - x, (n1y << 16) - y);
+	int vlim = 0;                       // most speed toward the aim (units a tic; 0: no limit)
+	if (nwVlim[p]) if (dn1 < 80.0) { vlim = nwVlim[p]; plain = 0; }
+	int tx = nwOnX[p], ty = nwOnY[p];
+	int stop = 0;                       // 1: the aim is a place to stand at, not one to pass through
+	int swimstage = 0;                  // hold at an open water shaft while climbing beside an overhang
+	int liftq = 0;                      // waiting off a lift: 1 another body rides its cell, 2 it is away (faced, to use it)
+	int ride = 0;                       // 1: riding a lift that is away, at the lift cell's point
+	int rux = 0, ruy = 0;               // the route's direction here (unit vector)
+	if (nwAct[p] == 1)
+	{
+		// walking back the way it came: first onto the data again, then crumb by crumb, the newest first
+		int done = 0;
+		if (!nwOff[p])
+		{
+			if (nwCrN[p] <= 0 || nwBackN[p] <= 0) done = 1;
+			else
+			{
+				int ch = p * NW_CRUMBS + (nwCrH[p] + NW_CRUMBS - 1) % NW_CRUMBS;
+				tx = nwCrX[ch]; ty = nwCrY[ch];
+				if (VectorLength(tx - x, ty - y) < 20.0)
+				{
+					nwCrH[p] = (nwCrH[p] + NW_CRUMBS - 1) % NW_CRUMBS;
+					nwCrN[p]--; nwBackN[p]--;
+				}
+			}
+		}
+		if (t - nwActT[p] > 105) done = 1;
+		if (done)
+		{
+			nwAct[p] = 0; nwFresh[p] = 1; nwPast[p] = 0;
+			if (nwYield[p]) { nwYield[p] = 0; nwCant[p] = t; nw_log("NVCANT", p, c); }      // no room found: the other one must
+			if (nwOff[p])
+			{
+				// still on ground without data: straight to the nearest cell, another one each time; then give up
+				int near = -1;
+				if (nwOffTry[p] < 3) near = nw_nearest(x, y, z, nwVia[p]);
+				if (near < 0) { nw_end(p, 3, "NVFAIL offdata"); return 0; }
+				nwOffTry[p]++;
+				nwAct[p] = 2; nwVia[p] = near; nwActT[p] = t;
+				nw_log("NVNEAR", p, near);
+			}
+		}
+	}
+	else
+	{
+		int look = NW_LOOK, lat = nwLat[p];
+		if (nwCare[p]) { look = NW_LOOK_EDGE; lat = 0; }
+		int cxp = nwCX[p], cyp = nwCY[p], sl = nwSegL[p];
+		int ax = (x >> 16) - cxp, ay = (y >> 16) - cyp;
+		int sx = nwSX[p], sy = nwSY[p];
+		int al = (ax * sx + ay * sy) / sl;                   // how far along the piece from c to n1 the body is
+		rux = nwRX[p]; ruy = nwRY[p];
+		int ex = nwEX[p], ey = nwEY[p];
+		int before = 0;                 // 1: before a turn, on the way to this cell's point
+		if (!nwPast[p])
+		{
+			// Not yet at this cell's point: the way there is route still to walk (no cut across the corner). The
+			// point is reached when the body has come as far as it along the way it came in, wherever it is across
+			// that way (it may be keeping right of the line to pass somebody); straight on there is no corner.
+			int far = VectorLength(ax << 16, ay << 16) >> 16;
+			if (far < 14) nwPast[p] = 1;
+			else if (!ex && !ey) { if (al > 0) nwPast[p] = 1; }
+			else if ((ex == sx && ey == sy) || ax * ex + ay * ey > -384) nwPast[p] = 1;
+			if (!nwPast[p])
+			{
+				al = -far;
+				if (ex || ey) before = 1;
+			}
+		}
+		if (nwRecent[p] > 0) { nwRecent[p]--; al = -look; before = 0; }      // recovery: to the cell's point first
+		int u = al + look;
+		if (u < 0 || n1 == c) u = 0;
+		if (n1 == g || n1 == c) lat = 0;
+		if (before)
+		{
+			// to the point, the body's place across the way taken from the way it came in
+			int el = VectorLength(ex << 16, ey << 16) >> 16;
+			tx = (cxp << 16) + ((ey * lat) << 16) / el;
+			ty = (cyp << 16) - ((ex * lat) << 16) / el;
+		}
+		else if (u <= sl || nwN2[p] < 0 || nwStr[p])
+		{
+			// a drop is walked on past the lower cell's point until the floor gives way (a small body still stands on the edge there);
+			// on a straight stretch the aim goes on along the same line
+			if (u > sl && k1 != NW_DROP && !nwStr[p]) u = sl;
+			tx = (cxp << 16) + ((((sx * u + sy * lat) << 8) / sl) << 8);
+			ty = (cyp << 16) + ((((sy * u - sx * lat) << 8) / sl) << 8);
+		}
+		else
+		{
+			int sl2 = nwSeg2L[p];
+			int s2x = nv_cx(nwN2[p]) - n1x, s2y = nv_cy(nwN2[p]) - n1y;
+			u -= sl;
+			if (u > sl2) u = sl2;
+			tx = (n1x << 16) + ((((s2x * u + s2y * lat) << 8) / sl2) << 8);
+			ty = (n1y << 16) + ((((s2y * u - s2x * lat) << 8) / sl2) << 8);
+		}
+		if (n1 == c || (n1 == g && nwAct[p] == 0)) stop = 1;     // the goal's point ahead, or the place to stand aside
+		if (nwOff[p] && nwAct[p] == 2) { tx = n1x << 16; ty = n1y << 16; }      // from ground without data: straight to that cell
+		// Death Row's submarine floor overhangs the pool. Swim in the open water south of the rim until
+		// the body's feet clear its underside, then turn onto the interior floor. A straight diagonal
+		// toward that floor lodges the swimmer under the hull before it can rise.
+		if (k1 == NW_SWIM && n1x >= 300 && n1x <= 1000
+			&& n1y >= 2700 && n1y <= 2800 && (nv_cy(c) > 2800 || nvZ[n1] - nvZ[c] > 128)
+			&& z < -205.0)
+		{
+			tx = n1x << 16; ty = (n1y + 24) << 16; stop = 1; swimstage = 1;
+		}
+		// A body half on a lift holds it down (lifted, it finds no room under the low ceiling beside it, and a plat that
+		// meets a body goes back down: p_plats.cpp:111-114), and the riders waited on it for good: TARNHILL's prison
+		// guardroom lift, four seekers for 90 s (2026-12-09); its pen, eight seekers, 7 of them 65-123 s (acc11-s8,
+		// 2026-12-10). A body on its own cell's floor, nearer that cell's point than the lift's, waits back from the
+		// lift, facing it (it uses it from there), while the lift is away from or moving past this cell's height, and
+		// while another body stands in the lift cell ahead (one rider to a cell: with that rule dropped, eight seekers
+		// boarded at once, stood on each other and the lift never rose, r9-s8p-c); a body already more on the lift
+		// than off goes on.
+		// (round 12: "more on the lift than off" is the body's middle on the lift's sector, not nearness to the two
+		// points, and the lift is busy while any body is over it, nl_lift_busy. A body half on a lift that is down stands
+		// at its floor: 8 over the pen's floor at TARNHILL's pen lift, so the test of its own floor takes 24)
+		if (k1 == NW_LIFT) if (!(nv_flags(c) & NW_F_LIFT)) if (nw_abs(z - (nvZ[c] << 16)) <= 24.0)
+		{
+			// the lift's floor and ceiling at its cell's point (tag 0: the sector there, p_acs.cpp:11872)
+			int lf_ = GetSectorFloorZ(0, n1x, n1y), lc_ = GetSectorCeilingZ(0, n1x, n1y);
+			if (!nl_on_sec(n1, x >> 16, y >> 16, lf_, lc_))
+			{
+				if (nw_abs(lf_ - (nvZ[c] << 16)) > 24.0) liftq = 2;
+				else if (nvOcc[n1]) { if (nvOcc[n1] != p + 1) liftq = 1; }
+				if (!liftq) liftq = nl_lift_busy(p, n1, lf_, lc_, t);
+				if (liftq)
+				{
+					// (why a wait passed 10 s: the lift's floor here, the cell's first body, its own height; one line a wait)
+					if (nxS[NX_LWAIT + p] == 350)
+						Log(s:"NVLIFTWAIT ", d:t, s:" p", d:p, s:" cell ", d:c, s:" lift ", d:n1, s:" q ", d:liftq, s:" floor ",
+							d:lf_ >> 16, s:" occ ", d:nvOcc[n1], s:" z ", d:z >> 16, s:" slow ", d:nwSlow[p]);
+					// (the place to wait: the cell's point; for a wide body NL_LIFT_BACK further from the lift: at the point
+					// itself the Berserker, radius 24, stood 1 unit over the lift's edge, r9-s8p-a. Every body 16 back was
+					// out of use range of TARNHILL's lift 2036 (73 units along the view; Sable 116 s, acc12-s2t), and the
+					// presser walking up to the lift instead brought the pen's jam back, acc13-s8p)
+					int bl_ = VectorLength((cxp - n1x) << 16, (cyp - n1y) << 16) >> 16;
+					tx = cxp << 16; ty = cyp << 16; stop = 1;
+					if (bl_ > 0) if (nxS[NX_WIDE + p]) { tx += (cxp - n1x) * NL_LIFT_BACK / bl_; ty += (cyp - n1y) * NL_LIFT_BACK / bl_; }
+					// (only inside its own cell: a point in the cell before sent the bot back and forth between the two,
+					// TARNHILL's lift 8009 at (-2464, 4568), 120 s, r9-s8p-b)
+					if (nv_stand(tx, ty, z) != c) { tx = cxp << 16; ty = cyp << 16; }
+					// Clear of the lift: a body whose box is over it holds it down. Further from the lift cell's point, 8 at a
+					// time, while the box there would be over the lift (still inside its own cell).
+					if (bl_ > 0)
+					{
+						int br_ = (GetActorProperty(0, APROP_Radius) >> 16) + 2;
+						for (int i_ = 0; i_ < 6; i_++)
+						{
+							if (!nl_box_on(n1, tx >> 16, ty >> 16, br_, lf_, lc_)) break;
+							int ox_ = tx + (cxp - n1x) * 8.0 / bl_, oy_ = ty + (cyp - n1y) * 8.0 / bl_;
+							if (nv_stand(ox_, oy_, nvZ[c] << 16) != c) break;
+							tx = ox_; ty = oy_;
+						}
+						// Another body nearer the place to wait holds it: this one holds where it stands, stepped back from the
+						// lift while its box is over it. Four waiters for TARNHILL's guardroom lift 8007 shoved each other over
+						// its edge at the two wait points, the lift met them and went back down, and eight seekers stood
+						// there up to 207 s (acc19-s8p, 2026-12-10).
+						int hd_ = VectorLength(tx - x, ty - y), hq_ = 0;
+						for (int q_ = 0; q_ < NW_MAXP; q_++)
+						{
+							if (q_ != p) if (nwPT[q_] >= t - 4) if (PlayerInGame(q_))
+							{
+								int qh_ = VectorLength(tx - nwPX[q_], ty - nwPY[q_]);
+								if (qh_ < NL_HOLD_GAP) if (qh_ < hd_) hq_ = 1;
+							}
+						}
+						// (also when it is nearer than NL_HOLD_GAP itself: it cannot get there past the other body. The Berserker
+						// pressed against a waiter on the wait point with his box 3 over the guardroom lift's edge under the low
+						// ceiling, and the lift rose 8 and went back down every 3 s for 20 s, acc21-s8p LFT/LFTBODY lines)
+						if (hq_)
+						{
+							tx = x; ty = y;
+							for (i_ = 0; i_ < 6; i_++)
+							{
+								if (!nl_box_on(n1, tx >> 16, ty >> 16, br_, lf_, lc_)) break;
+								ox_ = tx + (cxp - n1x) * 8.0 / bl_; oy_ = ty + (cyp - n1y) * 8.0 / bl_;
+								if (nv_stand(ox_, oy_, nvZ[c] << 16) < 0) break;
+								tx = ox_; ty = oy_;
+							}
+						}
+						// Its own box over the lift where it stands: straight away from the lift cell's point, 24 on. The walker
+						// stops within 16 of its place, and a Berserker 12 short of his (cell 4898's point lies with his box on the
+						// guardroom lift's edge) stood 1 over it; the lift rose and went back down 21 times (acc22-s8p3).
+						if (nl_box_on(n1, x >> 16, y >> 16, br_ - 1, lf_, lc_))
+						{
+							int ad_ = VectorLength(x - (n1x << 16), y - (n1y << 16)) >> 16;
+							if (ad_ > 0) { tx = x + (x - (n1x << 16)) / ad_ * 24; ty = y + (y - (n1y << 16)) / ad_ * 24; }
+						}
+					}
+				}
+			}
+		}
+	}
+	// Riding a lift that is away from this cell's height (nl_ride): at the lift cell's point. A rider is in its lift cell
+	// from NL_LIFT_NEAR of the point, and one that stood still there stood with its box over the edge it came over
+	// (TARNHILL's pen lift cells lie 24 from the pen's edge): the rising lift met it under the pen's low ceiling and went
+	// back down (p_plats.cpp:111-114) with a full wait each time (acc14-s8p, 2026-12-10).
+	if (nwAct[p] != 1) if (nv_flags(c) & NW_F_LIFT) if (nl_ride(c, n1, z)) { tx = nv_cx(c) << 16; ty = nv_cy(c) << 16; stop = 1; ride = 1; }
+	int wx = tx - x, wy = ty - y;
+	int dist = VectorLength(wx, wy);
+	int sdist = dist;                   // how far the place to stand at is
+	if (stop && n1 != c) if (!ride && !swimstage) sdist = dn1;
+	int ang = VectorAngle(wx, wy);
+	int ux = cos(ang), uy = sin(ang);
+	nwUX[p] = ux; nwUY[p] = uy;
+	if (stop && dist < 16.0) { nwUX[p] = 0; nwUY[p] = 0; }
+
+	// other bodies ahead: one that comes toward the bot is passed on the right (both step right), one that stands
+	// is gone round, one that goes the same way is followed at a distance
+	if (!rux && !ruy) { rux = ux; ruy = uy; }
+	// (after a look that found nobody the next steering does without one)
+	int b = -1;
+	if (nwNoScan[p]) { nwNoScan[p] = 0; nwBd = NW_NEAR; nwBl = 0; }
+	else
+	{
+		b = nw_front(p, c, n1, nwAct[p] == 0, x, y, z, rux, ruy, t);
+		if (b < 0) nwNoScan[p] = 1;
+	}
+	int latw = nwJx[p];
+	int gap = 100;
+	if (b >= 0)
+	{
+		if (nwBd < 130) plain = 0;
+		int bi = FixedMul(nwUX[b], rux) + FixedMul(nwUY[b], ruy);
+		// where the body is across the route line (units to the right of it)
+		int bl = nwBl + ((((x >> 16) - nwCX[p]) * ruy - ((y >> 16) - nwCY[p]) * rux) >> 16);
+		if (bi < -0.3)
+		{
+			// coming toward the bot: passed NW_PASS apart, on the right, or on the left when it is to the bot's
+			// right already (each sees the other at the same place across, so both choose alike)
+			if (nwBl > 6) latw = bl - NW_PASS;
+			else latw = bl + NW_PASS;
+			if (nwBd < 150 && nw_abs(nwBl) < 36) gap = 60;       // not yet clear of each other: slower
+		}
+		else if (bi < 0.3)
+		{
+			// standing: gone round NW_ROUND beside it, on the nearer side first
+			if ((nwBl > 4) != (nwRoundS[p] != 0)) latw = bl - NW_ROUND;
+			else latw = bl + NW_ROUND;
+			if (nwBd > 200) latw = nwJx[p];
+		}
+		else if (nw_abs(nwBl) < 40)
+		{
+			// going the same way in the bot's own lane: followed at a distance (of two abreast the higher player number drops behind)
+			if (nwBd >= 10 || p > b) { if (nwBd < 76) gap = (nwBd - 40) * 3; }
+		}
+		if (latw > 48) latw = 48;
+		if (latw < -48) latw = -48;
+		if (gap < 0) gap = 0;
+	}
+	else nwRoundS[p] = 0;
+	// (back to its own line at half the pace: the body passed is beside the bot for a few tics more)
+	int ease = 4 * nwDt[p];
+	if (b < 0) ease = 2 * nwDt[p];
+	if (nwLat[p] < latw) { nwLat[p] += ease; if (nwLat[p] > latw) nwLat[p] = latw; }
+	else if (nwLat[p] > latw) { nwLat[p] -= ease; if (nwLat[p] < latw) nwLat[p] = latw; }
+
+	// the view: eased round to the way the bot goes (to the bot it gives way to while it stands aside), at most NW_TURN_MAX a tic
+	int want = ang;
+	int cur = GetActorAngle(0);
+	if (dist < 20.0) want = cur;
+	if (liftq == 2) want = VectorAngle((n1x << 16) - x, (n1y << 16) - y);      // waiting for a lift: faced, to use it
+	if (nwYield[p])
+	{
+		if (stop || (nwAct[p] == 1 && t - nwActT[p] < 20))
+			want = VectorAngle(nwPX[nwYield[p] - 1] - x, nwPY[nwYield[p] - 1] - y);
+	}
+	int diff = (want - cur) & 0xFFFF;
+	if (diff >= 0.5) diff -= 1.0;
+	int turn = FixedMul(diff, NW_TURN_EASE);
+	if (nw_abs(turn) < 0.004) turn = diff;
+	if (turn > NW_TURN_MAX) turn = NW_TURN_MAX;
+	if (turn < -NW_TURN_MAX) turn = -NW_TURN_MAX;
+	SetActorAngle(0, (cur + turn) & 0xFFFF);
+	int miss = nw_abs(diff - turn);
+	int speed = 100;
+	if (miss > 0.25) speed = 45;
+	else if (miss > 0.125) speed = 75;
+	// (the tic between two steerings of a plain stretch turns the view on by the next eased step)
+	nwTurn2[p] = FixedMul(diff - turn, NW_TURN_EASE);
+	if (nwTurn2[p] > NW_TURN_MAX) nwTurn2[p] = NW_TURN_MAX;
+	if (nwTurn2[p] < -NW_TURN_MAX) nwTurn2[p] = -NW_TURN_MAX;
+	if (nwCare[p])
+	{
+		if (!nw_easy(k1)) { if (dn1 < 96.0) if (speed > 60) speed = 60; }
+		if (nwEdge[p]) if (k1 != NW_DROP) if (speed > 70) speed = 70;
+	}
+	int keys = 0;
+	int waiting = 0;
+
+	// (the link kinds' block: only where the cell's step is not plain ground)
+	int spd = VectorLength(vx, vy);
+	if (nwKindC[p])
+	{
+	// the move kind of the link being taken
+	if (k1 == NW_JUMP && dn1 < 80.0 && miss < 0.1) keys |= NW_K_JUMP;
+	// On Death Row the submarine's dry interior cell lies over a pool. While rising to it, both cells can read
+	// dry even though the body is still swimming below the floor; the link itself says to keep swimming up.
+	if (k1 == NW_SWIM || ((nv_flags(c) | nv_flags(n1)) & NW_F_WATER))
+	{
+		if (nvZ[n1] > (z >> 16) + 8 && (!swimstage || dist < 24.0)) keys |= NW_K_JUMP;
+		// swim up (p_user.cpp:3073-3077); by an overhang, wait until the open column is reached
+	}
+	int vel = VectorLength(GetActorVelX(0), GetActorVelY(0));
+	if (vel < 2.0) nwSlow[p]++; else nwSlow[p] = 0;
+	// use toggles a Duke door and reverses a raising door: never press it at a door that already stands open
+	int shut = 1;
+	// A link of a record whose door reads open that also crosses a door used by hand (NL_F_HAND): that door's rule.
+	// DEATHROW's ring room: the hologram ring's turned-back place and Duke door 403 lie on one link; the ring read open
+	// while the door stood shut, and with the ring's record dropped a bot pushed at the turned-back ring for 60 s (wd403)
+	int kd = k1;
+	if (k1 >= NW_SWITCH) if (nxS[NX_REC + p] > 0) if (nvX[NV_XTYPE + nxS[NX_REC + p] - 1] & NL_F_HAND)
+		if (nl_open(nxS[NX_REC + p] - 1, c, n1)) kd = NW_DOOR;
+	if (kd == NW_DOOR)
+	{
+		int dtag = nv_tag(n1), dc = n1;
+		if (!dtag) { dtag = nv_tag(c); dc = c; }
+		// read at the door cell's point: a sloped door read at (0, 0) is far off
+		int dx = nv_cx(dc), dy = nv_cy(dc);      // whole units (p_acs.cpp:11878)
+		if (dtag) if (GetSectorCeilingZ(dtag, dx, dy) - GetSectorFloorZ(dtag, dx, dy) >= 56.0) shut = 0;
+	}
+	// The tag is read through the first sector that has it: a door whose tag another, open sector shares reads open
+	// while it is shut (TARNHILL's tag 2037: sector 565 open, the door 640 shut), and the bot stood before it for good
+	// (NVFAIL timeout after 4200 tics, twice a round). Held up that long before a door that reads open, it tries use.
+	if (kd == NW_DOOR) if (!shut) if (nwSlow[p] > NW_DOOR_DOUBT) shut = 1;
+	// (not while another body has the lift: a waiter's press does nothing to a lift on its way, and lowers one that has
+	// just carried its rider up; the Berserker pressed every 3 s through a 20 s wait, acc21-s8p LFTUSE lines)
+	if (liftq == 1) shut = 0;
+	if ((kd == NW_DOOR || k1 == NW_LIFT) && shut && nwSlow[p] > 6 && t - nwUseT[p] > 35 && miss < 0.1)
+	{
+		// only the first of a queue presses, and nobody within NW_USE_GAP tics of the last press there
+		if ((b < 0 || nwBd >= NW_TOUCH) && nw_use_ok(x, y, t))
+		{
+			keys |= NW_K_USE;
+			nwUseT[p] = t;
+			nw_use_mark(x, y, t);
+		}
+	}
+	// waiting at a door or for a lift is on purpose, for a while: after that the stuck checks run again (and give up)
+	if (kd == NW_DOOR) waiting = nwSlow[p] > 0 && nwSlow[p] <= NW_DOOR_WAIT;
+	if (k1 == NW_LIFT) waiting = nwSlow[p] > 0 && nwSlow[p] <= NW_LIFT_WAIT;
+	// riding a lift: stand still until it has brought the bot up to the cell's height
+	// (bounded like the wait for a lift: a lift held down for longer lets the stuck checks run)
+	if (nv_flags(c) & NW_F_LIFT) { if (nl_ride(c, n1, z)) { if (!ride) speed = 0; waiting = nwSlow[p] <= NW_LIFT_WAIT; } }
+	// standing on another body on a lift (two riders pushed into one place end up one on the other): a step off it.
+	// The two are higher than the lift has room for, and the lift turned back near its top for good (acc r9-s8p-a:
+	// Dunmore on Pilgrim at (-2912, 6816) for 18 s).
+	if ((nv_flags(c) | nv_flags(n1)) & NW_F_LIFT) if (nwSide[p] <= 0) if (z - GetActorFloorZ(0) >= 32.0) if (nw_abs(GetActorVelZ(0)) < 1.0)
+	{
+		nwSide[p] = 10; nwSideKey[p] = 0;
+		if (p & 1) nwSideKey[p] = NW_K_LEFT;
+		nw_log("NVONBODY", p, c);
+	}
+	if (liftq == 1) waiting = 1;
+	if (liftq == 2) waiting = nwSlow[p] <= NW_LIFT_WAIT;           // (bounded as the wait at the lift itself)
+	// A wait off a lift is bounded by its own count: nwSlow starts again at any push, and a waiter that shifted on
+	// its feet waited for good (TARNHILL's lift 4001 from its top: 65 s to the end of a round, acc16-s8t)
+	if (liftq) { nxS[NX_LWAIT + p]++; if (nxS[NX_LWAIT + p] > NL_WAIT_MAX) { nw_end(p, 3, "NVFAIL liftwait"); return 0; } }
+	// tics waited in a row at a gate, a shut door or a teleporter's busy way out (nwWait): a wait that ends starts the
+	// count again, so the tics of one wait are not counted against the next (a gate's wait against the teleporter's)
+	int held = 0;
+	if (k1 == NW_GATE)
+	{
+		int tag = nv_tag(n1);
+		if (!tag) tag = nv_tag(c);
+		if (tag && !ng_open(tag))
+		{
+			speed = 0; waiting = 1; held = 1;
+			nwWait[p]++;
+			if (nwWait[p] > NW_GATE_WAIT) { nw_end(p, 3, "NVFAIL gateshut"); return 0; }
+		}
+	}
+	// the links section's kinds (a door or lift worked from a switch, a polyobject door): the bot stands before a
+	// shut one; in a doorway cell on the near side of its shut door it uses the door, by the rule of the doors above
+	if (k1 >= NW_SWITCH)
+	{
+		if (nl_hold(p, c, n1, k1))
+		{
+			speed = 0; waiting = 1;
+			// shut in behind a free link's door: as at a shut gate, the destination is given up after a while
+			if (k1 == NW_SWITCH) if (!(nvX[NV_XTYPE + nxS[NX_REC + p] - 1] & 15)) { held = 1; if (++nwWait[p] > NW_GATE_WAIT) { nw_end(p, 3, "NVFAIL doorshut"); return 0; } }
+		}
+		if ((b < 0 || nwBd >= NW_TOUCH) && nw_use_ok(x, y, t))
+		{
+			if (nl_push(p, n1, k1)) { keys |= NW_K_USE; nw_use_mark(x, y, t); }
+		}
+	}
+	}
+	// A teleporter one step ahead whose way out a body stands on: stop short of it. Once in the teleporter's cell a
+	// body slides over the line on its speed before the wait there holds it (TARNHILL's town teleporter: a seeker
+	// came out onto one that had come out 9 tics before and killed him, and the next killed it, 2026-12-09).
+	if (nwD2C[p] == n1) if (nwD2[p] >= 0) if (nv_kind(n1, nwD2[p]) == NW_TELE) if (dn1 < NW_TELE_SHORT)
+	{
+		int rt = nl_find(n1, nwD2[p]);
+		// (bounded: a team-mate who stays there ends the walk, and the seeker plans again; a wait while others cross
+		// the same line one by one is not counted)
+		int tb = -1;
+		if (rt >= 0) tb = nl_tele_busy(p, rt);
+		if (tb > 0)
+		{
+			speed = 0; waiting = 1; held = 1;
+			if (tb == 1) if (++nwWait[p] > NL_TELE_WAIT) { nw_end(p, 3, "NVFAIL telebusy"); return 0; }
+		}
+	}
+	if (!held) nwWait[p] = 0;
+	if (nxS[NX_VIA + p]) speed = nl_speed(p, n1, speed);       // the last step to a switch (the links section)
+	if (gap < speed) speed = gap;
+	if (nwAct[p] == 1 && speed > 80) speed = 80;
+	if (speed < 75) plain = 0;          // (a turn of the view alone, speed 75, does not ask for a steering every tic)
+
+	// a body in the way that the bot cannot get past
+	int touch = 0;
+	if (b >= 0) { if (nwBd < NW_TOUCH) touch = 1; }
+	if (touch)
+	{
+		if (spd < 2.0) nwBlock[p]++;
+		if (nwBlock[p] > 6)
+		{
+			waiting = 1;
+			if (nwAct[p] == 0)
+			{
+				int may = nw_blocked(p, b, c, n1, t);
+				if (may < 0) return 0;
+				if (may < speed) speed = may;
+			}
+			else if (nwAct[p] == 1 && nwBlock[p] > 30) nwActT[p] = t - 200;        // no way back either: stop backing
+		}
+	}
+	else if (nwBlock[p]) nwBlock[p] = nwBlock[p] * 3 / 4;
+	if (nwYield[p]) waiting = 1;
+	// standing aside: until the other bot is past (this bot lies behind its way), has stopped, or NW_YIELD_HOLD tics
+	if (nwAct[p] == 2)
+	{
+		if (nwYield[p])
+		{
+			int yq = nwYield[p] - 1;
+			int free = 0;
+			if (nwMode[yq] != 1 || t - nwPT[yq] > NW_STALE) free = 1;
+			else if ((((x - nwPX[yq]) >> 16) * nwUX[yq] + ((y - nwPY[yq]) >> 16) * nwUY[yq]) >> 16 < -8) free = 1;
+			if (t - nwActT[p] > NW_YIELD_HOLD) free = 1;
+			if (free && t - nwActT[p] > 12)
+			{
+				nwAct[p] = 0; nwYield[p] = 0; nwFresh[p] = 1;
+				nw_log("NVRESUME", p, c);
+			}
+		}
+		else if (t - nwActT[p] > 140) { nwAct[p] = 0; nwFresh[p] = 1; }    // the cell beside was not reached
+	}
+	// on ground the data does not cover (a nook, a door recess) for too long: back the way it came
+	if (nwOffT[p] > NW_OFF_TICS) if (nwAct[p] == 0)
+	{
+		nwOffT[p] = 0;
+		nwOffN[p]++;
+		nw_back(p, 2, "NVOFF");
+	}
+
+	// stuck: no ground gained since the last check, and not waiting on purpose
+	if (t - nwLastT[p] >= NW_STUCK_TICS)
+	{
+		nwLastT[p] = t;
+		int moved = VectorLength(x - nwLastX[p], y - nwLastY[p]);
+		if (moved < NW_STUCK_DIST && !waiting)
+		{
+			nwStuckRun[p]++;
+			nwStuckN[p]++;
+			nw_log("NVSTUCK", p, c);
+			// given up after NW_GIVEUP stuck checks in a row, or as many with no step of the route done in between
+			// (a bot that only moves about before a body it cannot pass)
+			nwStall[p]++;
+			// a body that is not on the route but beside it (in a passage two cells wide) holds the bot up as well
+			int nb = b, nl = nwBl;
+			if (nb < 0)
+			{
+				nb = nw_beside(p, c, x, y, z, t);
+				if (nb >= 0) nl = (((nwPX[nb] - x) >> 16) * uy - ((nwPY[nb] - y) >> 16) * ux) >> 16;
+			}
+			// (what held it, for tools that sort stuck checks by cause: the link taken and its next cell, the body in
+			// front / beside, the recovery under way, the body's radius and height over its floor and its cell, the turn
+			// still to make (1/256 of a turn), the speed and the aim relative to the body; docs/nav-coverage.md)
+			Log(s:"NVSTUCKX ", d:t, s:" p", d:p, s:" k ", d:k1, s:" n ", d:n1, s:" dn ", d:dn1 >> 16, s:" b ", d:b, s:" bd ", d:nwBd,
+				s:" nb ", d:nb, s:" act ", d:nwAct[p], s:" off ", d:nwOff[p], s:" edge ", d:nwEdge[p], s:" run ", d:nwStuckRun[p],
+				s:" r ", d:GetActorProperty(0, APROP_Radius) >> 16, s:" fz ", d:(z - GetActorFloorZ(0)) >> 16, s:" cz ", d:(z >> 16) - nvZ[c],
+				s:" miss ", d:miss >> 8, s:" spd ", d:spd >> 16, s:" aim ", d:(tx - x) >> 16, s:" ", d:(ty - y) >> 16, s:" slow ", d:nwSlow[p],
+				s:" blk ", d:nwBlock[p], s:" kc ", d:nwKindC[p], s:" crouch ", d:nxS[NX_CROUCH + p]);
+			if (nwStuckRun[p] >= NW_GIVEUP || nwStall[p] >= NW_GIVEUP)
+			{
+				if (nb >= 0) nw_end(p, 3, "NVFAIL blocked");
+				else nw_end(p, 3, "NVFAIL stuck");
+				return 0;
+			}
+			// recovery, harder each time: find the cell again and walk to its point; a sidestep (with a hop when no
+			// body is near to land on); back the way it came, further each time
+			nwCol[p] = -1;
+			nwFresh[p] = 1; nwPast[p] = 0;
+			// Held up by no body: the walk's own line (up to NW_JITTER beside the route line) goes over to the other side
+			// of the route line from where the body stands. The data finds a way for the body on the route line; what
+			// holds it is on its side of it (the Berserker's box on a crate corner exactly a radius off the line,
+			// TARNHILL (744, 8504): 40 stuck checks in one round, 2026-12-10).
+			if (nb < 0)
+			{
+				int so = ((x >> 16) - nwCX[p]) * nwSY[p] - ((y >> 16) - nwCY[p]) * nwSX[p];     // (only its sign)
+				if (so < 0) nwJx[p] = NW_JITTER; else nwJx[p] = -NW_JITTER;
+				// Stuck again where it was stuck last with no bot near: something the bot does not know stands there (a
+				// player who is not a bot: the test's hider at its start, TARNHILL (-3512, 4512), held Sable 71 s,
+				// acc11-s4). A radius-16 body goes round it NW_ROUND beside the line, on the other side each time.
+				if (!nxS[NX_WIDE + p]) if (VectorLength(x - nxS[NX_STX + p], y - nxS[NX_STY + p]) < NW_STUCK_DIST)
+				{
+					if (nwStuckN[p] & 1) nwJx[p] = NW_ROUND; else nwJx[p] = -NW_ROUND;
+				}
+				// A wide body stuck there again: the link it is on is one the data takes for him with no room to spare (a
+				// radius-24 box passes it only exactly on the line). The Berserker cut the corner from cell 950 into 1039,
+				// TARNHILL (2522, 4239), and stood against a wall's end for good on two walks (r9-bsk, 2026-12-10). The link is
+				// left out of his ways from then on, when this cell has another way on.
+				if (nxS[NX_WIDE + p]) if (VectorLength(x - nxS[NX_STX + p], y - nxS[NX_STY + p]) < NW_STUCK_DIST)
+					if (nwAct[p] == 0) if (c != g) if (nwNext[p] != c)
+				{
+					int wb = nxS[NX_WBAD + p];
+					nxS[NX_WBAD + p] = c * 8 + nwDir[p] + 1;
+					if (nw_dir_wide(c, g) < 0) nxS[NX_WBAD + p] = wb;
+					else { nwD2C[p] = -1; nw_log("NVWIDEBAD", p, c); }
+				}
+				// Stuck again at one spot with no body near, farther than NW_SPLIT_OFF from the cell's point: maybe across a
+				// line from it in a column the line splits (nw_split). The cell on the body's side is taken from now on
+				// while the column search gives this one.
+				if (VectorLength(x - nxS[NX_STX + p], y - nxS[NX_STY + p]) < NW_STUCK_DIST) if (nwAct[p] == 0)
+					if (VectorLength(x - (nv_cx(c) << 16), y - (nv_cy(c) << 16)) > NW_SPLIT_OFF)
+				{
+					int sn = nw_split(c, x, y, z);
+					if (sn >= 0) { nxS[NX_SPLITC + p] = c + 1; nxS[NX_SPLITN + p] = sn + 1; nwCol[p] = -1; nw_log("NVSPLIT", p, sn); }
+				}
+				// Stuck on ground more than NW_CUT_DZ over its cell, away from the cell's point, with no split cell taken:
+				// counted toward a cut-off (nw_cut_count); the NW_CUT_N-th check ends the walk
+				if (nwAct[p] == 0) if (!nxS[NX_SPLITC + p]) if (z <= GetActorFloorZ(0)) if ((z >> 16) - nvZ[c] > NW_CUT_DZ)
+					if (VectorLength(x - (nv_cx(c) << 16), y - (nv_cy(c) << 16)) > NW_SPLIT_OFF)
+						if (nw_cut_count(p, c, x, y, t)) return 0;
+				nxS[NX_STX + p] = x; nxS[NX_STY + p] = y;
+			}
+			// what a person does first when the way does not give: try it as a door (the data misses a door now and then).
+			// Not on a link whose door or switch record reads open: use would shut it again. A bot held up a moment by
+			// DEATHROW's harbour door while it slid open pressed it shut, and went back to the switch, for 40 s
+			// (walk test wharb1, 2026-12-11).
+			// Held up for NW_USE_OPEN_RUN checks with no step of the route done, all the same, it is no door sliding open: the record may be another
+			// door's than the one in the way (DEATHROW's Duke door 403 at (740, 80), shut, on a link whose record is the
+			// polyobject door of line 1853, open: Terminator stood before it 64 s, 2026-12-11), and use is tried.
+			int tryUse = 1;
+			if (nwK1[p] >= NW_SWITCH) if (nxS[NX_REC + p] > 0) if (nwStall[p] < NW_USE_OPEN_RUN) if (nl_open(nxS[NX_REC + p] - 1, c, nwNext[p])) tryUse = 0;
+			if (tryUse && nb < 0 && !nwOff[p] && (nwStuckRun[p] & 1) && nw_use_ok(x, y, t)) { keys |= NW_K_USE; nw_use_mark(x, y, t); }
+			// Held up by a body again and again (a sidestep, a push, stuck once more: the run of stuck checks starts again at
+			// each push and never comes to the backing off): the two settle it as two that meet head-on. Of two walkers the
+			// higher player number gives way; a bot that stands is asked to make way. Two scouts held each other up at
+			// TARNHILL (2556, 4028) for 10 s in three goes (h4-tarnhill-before-0, 2026-12-11).
+			if (nb >= 0) if (!nwOff[p]) if (nwAct[p] == 0) if (!nwYield[p]) if (nwStall[p] >= NW_BODY_STALL)
+			{
+				if (nwMode[nb] == 1 && t - nwPT[nb] <= NW_STALE) { if (p > nb && !nwYield[nb]) nw_yield(p, nb, c); }
+				else if (PlayerIsBot(nb)) nwAsk[nb] = p + 1;
+			}
+			if (nb >= 0 && !nwOff[p] && nwStuckRun[p] < 5)
+			{
+				// held up by a body: a step to the side away from it
+				nwSide[p] = 10;
+				nwSideKey[p] = 0;
+				if (nl > 0) nwSideKey[p] = NW_K_LEFT;
+			}
+			else if (nwOff[p] || (nwStuckRun[p] >= 3 && (nwStuckRun[p] & 1)))
+			{
+				if (nwAct[p] != 1) nw_back(p, nwStuckRun[p] / 2 + 1, "NVBACK");
+			}
+			else if (nwStuckRun[p] & 1) nwRecent[p] = 10 + 4 * nwStuckRun[p];
+			else
+			{
+				nwSide[p] = 8 + 2 * nwStuckRun[p];
+				nwSideKey[p] = 0;
+				if (b < 0) nwSideKey[p] = NW_K_JUMP;
+				if (nwStuckRun[p] & 2) nwSideKey[p] |= NW_K_LEFT;
+			}
+		}
+		else if (moved >= NW_STUCK_DIST && nwStuckRun[p] > 0)
+		{
+			nwRecoverN[p]++;
+			nw_log("NVRECOVER", p, c);
+			nwStuckRun[p] = 0;
+			nwOffTry[p] = 0;
+		}
+		nwLastX[p] = x; nwLastY[p] = y;
+	}
+
+	// the keys: toward the aim and against the sideways drift (a player strafes to hold a line); a brake by keys when
+	// it must stand, or the coast would carry it past the place it stops at
+	int val = FixedMul(vx, ux) + FixedMul(vy, uy);
+	int fx = -vx / 4, fy = -vy / 4;
+	if (speed > 0 && !(stop && FixedMul(val, 3.0) > sdist) && !(vlim && val > vlim))
+	{
+		if (stop && sdist < 24.0) speed = speed * (sdist >> 16) / 24;
+		fx = ux / 100 * speed - (vx - FixedMul(val, ux)) / 4;
+		fy = uy / 100 * speed - (vy - FixedMul(val, uy)) / 4;
+	}
+	if (nwSide[p] > 0)
+	{
+		// a sidestep across the way (recovery)
+		nwSide[p]--;
+		fx = ux / 3 + uy; fy = uy / 3 - ux;
+		if (nwSideKey[p] & NW_K_LEFT) { fx = ux / 3 - uy; fy = uy / 3 + ux; }
+		keys |= nwSideKey[p] & NW_K_JUMP;
+	}
+	nwFX[p] = fx; nwFY[p] = fy; nwDt[p] = 1;
+	nwCoast[p] = plain;
+	if (plain) if (nwStr[p]) if (nwPast[p]) if (speed == 100) if (!nwOdd[p]) { nwCoast[p] = 3; nwNoScan[p] = 0; }
+	if (keys | nwSide[p] | nwStuckRun[p]) nwCoast[p] = 0;
+	return keys | nw_keys(p, fx, fy, cur + turn);
+}
+
+// Is the calling body wider than radius 16 (the Berserker)? Kept for player p: nv_dir routes him by the links he fits,
+// also when another bot asks about his way (NX_FOR).
+function int nw_wide (int p)
+{
+	int w = GetActorProperty(0, APROP_Radius) > 16.0;
+	if (p >= 0) if (p < NW_MAXP) if (nxS[NX_STRAND + p] & 1) w = 0;
+	if (p >= 0) if (p < NW_MAXP) nxS[NX_WIDE + p] = w;
+	return w;
+}
+
+function int nw_go (int p, int g)
+{
+	if (p < 0 || p >= NW_MAXP || g < 0 || g >= NV_CELLS) return 0;
+	int x = GetActorX(0), y = GetActorY(0), z = GetActorZ(0);
+	if (nw_cut(p)) return 0;                   // cut off where he stands: no walk from here (nw_cut)
+	int c = nv_stand(x, y, z);
+	nwOff[p] = 0;
+	nwOnX[p] = x; nwOnY[p] = y;
+	if (c < 0)
+	{
+		// standing on ground the data does not cover: the walk starts by going to the nearest cell
+		c = nw_nearest(x, y, z, -1);
+		if (c < 0) return 0;
+		nwOff[p] = 1;
+		nwOnX[p] = nv_cx(c) << 16; nwOnY[p] = nv_cy(c) << 16;
+	}
+	int st = nxS[NX_STRAND + p] & ~1;          // (the narrow walk was the last walk's only)
+	nxS[NX_STRAND + p] = st;
+	int wide = nw_wide(p);
+	if (c != g) if (nv_dir(c, g) < 0)
+	{
+		// A wide body on a cell only a narrow one fits (put or shoved there): the first step off it is his whatever its
+		// width, to a neighbour a way he fits leads on from; he walks to it as from ground without data. Before, every
+		// walk was refused and the Berserker stood on TARNHILL's cell 1306 for good (3 NVNARROW lines a second, r8-hal5).
+		int n = -1, m, d;
+		if (wide) for (d = 0; d < 8; d++)
+		{
+			if (n < 0) if (nv_kind(c, d)) if (nv_kind(c, d) != NW_AVOID)
+			{
+				m = nv_nbr(c, d);
+				if (m >= 0) { if (m == g) n = m; else if (nv_dir(m, g) >= 0) n = m; }
+			}
+		}
+		// Stranded where no way he fits leads out (a drop the data let him take; a shove): no way out of his cell fits
+		// him, or his third walk in a row from this cell is refused. This walk takes the narrow ways (he is a radius-16
+		// body to the routes until the next walk) rather than stand there for good: TARNHILL's pocket at cell 3542,
+		// whose ways out fit him for a cell or two and then no more, held the Berserker 97 s (acc16-s4t) and 121 s
+		// (acc18-s8t, 356 walks refused)
+		if (n < 0) if (wide)
+		{
+			int sn = (st >> 1) & 7;
+			if ((st >> 4) != c + 1) sn = 0;
+			if (sn < 7) sn++;
+			st = ((c + 1) << 4) | (sn << 1);
+			nxS[NX_STRAND + p] = st;
+			if (sn >= 3 || !nw_fit_out(c))
+			{
+				nxS[NX_WIDE + p] = 0; nxS[NX_STRAND + p] = st | 1;
+				if (nv_dir(c, g) >= 0) { n = c; Log(s:"NVWIDESTRAND ", d:Timer(), s:" p", d:p, s:" at ", d:c); }
+				else { nxS[NX_WIDE + p] = 1; nxS[NX_STRAND + p] = st; }
+			}
+		}
+		if (n < 0)
+		{
+			// (a wide body: no way he fits leads there; logged once a second at most)
+			if (wide) if (Timer() - nxS[NX_NARROWT + p] >= 35 || !nxS[NX_NARROWT + p])
+			{
+				nxS[NX_NARROWT + p] = Timer();
+				Log(s:"NVNARROW ", d:Timer(), s:" p", d:p, s:" from ", d:c, s:" to ", d:g, s:" ", d:nv_cx(g), s:" ", d:nv_cy(g), s:" ", d:nvZ[g]);
+			}
+			return 0;
+		}
+		if (n != c)
+		{
+			Log(s:"NVWIDEOFF ", d:Timer(), s:" p", d:p, s:" from ", d:c, s:" via ", d:n);
+			c = n;
+			nwOff[p] = 1;
+			nwOnX[p] = nv_cx(c) << 16; nwOnY[p] = nv_cy(c) << 16;
+		}
+	}
+	nxS[NX_STRAND + p] &= 1;                   // a walk set off: his refusals in a row end
+	nw_occ_in(p, c);
+	nwCell[p] = c;
+	// A stay at a teleporter (NX_TELE0, its first go) is kept only while the same walk goes on: a step back out of the
+	// pad's cell and a go again. A new goal, or a walk that had ended or was stopped (a new life: sk_reset stops it),
+	// starts the count anew; before, a bot that left a pad without crossing and came back within NL_TELE_ALL kept the
+	// old first tic and got a shortened stay.
+	if (nwMode[p] != 1) nxS[NX_TELE0 + p] = 0;
+	else if (nwGoal[p] != g) nxS[NX_TELE0 + p] = 0;
+	nwGoal[p] = g;
+	nwMode[p] = 1;
+	nwWay[p] = 0; nwAsk[p] = 0;
+	nwFresh[p] = 1;
+	nwCol[p] = -1;
+	nwT0[p] = Timer();
+	nwLastX[p] = GetActorX(0); nwLastY[p] = GetActorY(0);
+	nwStuckRun[p] = 0; nwRecent[p] = 0; nwSide[p] = 0; nwWait[p] = 0; nwSlow[p] = 0;
+	nl_reset(p);
+	nwAct[p] = 0; nwYield[p] = 0; nwBlock[p] = 0; nwOdd[p] = 0; nwPast[p] = 0; nwEX[p] = 0; nwEY[p] = 0; nwLat[p] = 0; nwRoundS[p] = 0;
+	nwOffT[p] = 0; nwOffTry[p] = 0; nwCrN[p] = 0; nwVia[p] = -1; nwNext[p] = c;
+	// (a wide body keeps to the route line itself: 6 units beside it the Berserker (radius 24) caught the jamb of a
+	// doorway 64 wide, TARNHILL (-1272, 10272): 9 stuck checks, acc11-s2)
+	if (wide) nwJx[p] = 0; else nwJx[p] = Random(-NW_JITTER, NW_JITTER);
+	nwNarrow[p] = 0; nwStall[p] = 0; nwCoast[p] = 0; nwDt[p] = 1; nwForceC[p] = -1; nwBadN[p] = 0; nwRoundC[p] = -1; nwNCol[p] = -1; nwD2C[p] = -1; nwNoScan[p] = 0; nwLastT[p] = nwT0[p];
+	if (!nwOff[p]) nw_crumb(p, x, y);
+	Log(s:"NVGO ", d:Timer(), s:" p", d:p, s:" from ", d:c, s:" ", d:nv_cx(c), s:" ", d:nv_cy(c), s:" ", d:nvZ[c],
+		s:" to ", d:g, s:" ", d:nv_cx(g), s:" ", d:nv_cy(g), s:" ", d:nvZ[g]);
+	return 1;
+}
+
+// A random reachable destination at least 640 units away, not on a damaging or avoided cell.
+function int nw_pick (int p)
+{
+	nw_wide(p);
+	int c = nv_stand(GetActorX(0), GetActorY(0), GetActorZ(0));
+	if (c < 0) c = nw_nearest(GetActorX(0), GetActorY(0), GetActorZ(0), -1);
+	if (c < 0) return -1;
+	for (int i = 0; i < 60; i++)
+	{
+		int g = Random(0, NV_CELLS - 1);
+		if (nv_flags(g) & (NW_F_DAMAGE | NW_F_AVOID)) continue;
+		if (VectorLength((nv_cx(g) - nv_cx(c)) << 16, (nv_cy(g) - nv_cy(c)) << 16) < 640.0
+			&& nw_abs(nvZ[g] - nvZ[c]) < 64) continue;
+		if (!ng_reach(nv_region(c), nv_region(g))) continue;
+		return g;
+	}
+	return -1;
+}
+
+// Is this the running map? Its lump name, then floor heights at a few cells (a MapSpot dropped there).
+function int nw_probe (void)
+{
+	if (StrICmp(StrParam(n:PRINTNAME_LEVEL), NV_LUMP)) return 0;
+	for (int i = 0; i < NV_FP; i++)
+	{
+		int tid = UniqueTID();
+		if (!SpawnForced("MapSpot", nvFp[i * 3] << 16, nvFp[i * 3 + 1] << 16, (nvFp[i * 3 + 2] + 32) << 16, tid, 0))
+			return 0;
+		int fz = GetActorFloorZ(tid) >> 16;
+		Thing_Remove(tid);
+		if (nw_abs(fz - nvFp[i * 3 + 2]) > 1) return 0;
+	}
+	return 1;
+}
+
+function int nv_call (int op, int a, int b, int c)
+{
+	switch (op)
+	{
+	case 0: return nw_probe();
+	case 1:
+		int keys = nw_think();
+		int me = PlayerNumber();            // (nw_track sets the activator to the players it looks at)
+		nw_track();
+		// (a held jump drops the crouch key, p_user.cpp:3763-3765: no jump while the step needs a crouch)
+		if (keys >= 0) if (nwMode[me] == 1) if (nxS[NX_CROUCH + me]) keys = (keys & ~NW_K_JUMP) | NW_K_CROUCH;
+		return keys;
+	case 2: return nw_go(a, b);
+	case 3: return nw_pick(a);
+	case 4:
+		if (nwWay[a]) return nwWay[a] - 1;
+		return nwMode[a];
+	case 5:
+		if (b == 0) return nwStuckN[a];
+		if (b == 1) return nwRecoverN[a];
+		if (b == 2) return nwFallN[a];
+		if (b == 4) return nwYieldN[a];
+		if (b == 5) return nwOffN[a];
+		if (b == 6) return nwAct[a] + nwPast[a] * 4 + nwOff[a] * 8 + nwCoast[a] * 16 + (nwYield[a] != 0) * 32 + nwStuckRun[a] * 64;   // (for a test's log)
+		if (b == 7) return nwLat[a];
+		if (b == 8) return nwBlock[a];
+		if (b == 9) return nwNext[a];
+		return nwTics[a];
+	case 6: return nwCell[a];
+	case 7:
+		if (b == 0) return nv_cx(a);
+		if (b == 1) return nv_cy(a);
+		if (b == 3) return nvStorey[a];         // its storey word: NW_S_CROUCH, NW_S_SMALL, crouched links
+		return nvZ[a];
+	case 8: return NV_CELLS;
+	case 9:
+		nwMode[a] = 0;
+		return 1;
+	case 10:
+		if (a < 0 || a >= NV_CELLS || b < 0 || b >= NV_CELLS) return 0;
+		nw_wide(PlayerNumber());
+		return ng_reach(nv_region(a), nv_region(b));
+	case 11: return nv_locate(a << 16, b << 16, c << 16);
+	}
+	return 0;
+}

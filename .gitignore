@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.o
+*.wad
+*.pk3
+*.lmp
+*.ini
+/build/
