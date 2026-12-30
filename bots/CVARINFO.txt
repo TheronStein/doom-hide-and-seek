@@ -1,0 +1,18 @@
+// bots/CVARINFO.txt
+// System: chaoscore-hns
+// Seeker bots (work in progress): the settings of bots/SEEKER.acs, in build/hns-bots.pk3 (docs/bots-seekers.md).
+server int hns_bot_seekers = 0;    // seeker bots the game keeps on the seeking team (tools/play-bots.sh sets it)
+server int hns_bot_classes = 0;    // 1: the five counts below are the roster (tools/play.sh's class flags). 0: classes stay mixed
+server int hns_bot_hunter = 0;     // with hns_bot_classes 1, how many of the seeker bots are Hunters
+server int hns_bot_scouter = 0;    // Scouters
+server int hns_bot_berserker = 0;  // Berserkers
+server int hns_bot_terminator = 0; // Terminators
+server int hns_bot_tactician = 0;  // Tacticians
+server int hns_bot_manage = 0;     // 1: with hns_bot_seekers 0 the seeker bots are taken out again
+server int hns_bot_headstart = 10; // seconds the seeker bots stand still at a round's start on a map that holds nobody (no pen, no gates)
+server int hns_bot_log = 0;        // 1: the bots' decisions and a heartbeat go to the log (the tests read them)
+server int hns_bot_react = 12;     // tics between a seeker bot noticing a hider and turning on him (taken 60 to 140 % of it each time)
+server int hns_bot_vanish = 100;   // percent of the chance a seeker bot has to notice a vanished hider (0: never, except by walking into him)
+server int hns_bot_hear = 100;     // percent of the distance at which the seeker bots hear a taunt or a shot (0: deaf)
+server int hns_bot_aim = 100;      // percent of the seeker bots' aim error (0: dead on, 200: twice as wild)
+server int hns_bot_track = 4;      // seconds the seeker bots keep knowing where a hider is after the last time one of them saw him (then only where he was)

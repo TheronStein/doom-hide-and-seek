@@ -1,0 +1,881 @@
+// bots/SEEKER.acs
+// System: chaoscore-hns
+// Seeker bots (work in progress): the library HNSBOTS that steers puppet bot bodies as seekers: round flow, the view and the keys, the roster kept by hns_bot_seekers; the search is seek-search.acs, the senses seek-sense.acs, the chase and the fight seek-fight.acs, class abilities seek-ability.acs, the team roles by class seek-role.acs (docs/bots-seekers.md).
+//
+// A puppet is a stock bot body whose bot script (the lump BPUPPET, bots/BPUPPET.lump) runs BP_Think every tic with
+// the body as activator and presses the keys it answers. Walking is the navigation layer's (NV_Call, the walker
+// maps/lib/navwalk.acs in build/hns-nav.pk3), used only through its calls: go to a cell, think, state, stop.
+// The search data (spots, places, areas, gates, zones of every map) is generated: tools/seek-build.py -> skdata.acs.
+// Nothing in src/ loads or knows this library.
+#library "HNSBOTS"
+#include "zcommon.acs"
+#include "skdata.acs"
+
+#define SK_MAXP 64
+#define SK_TEAM_HIDERS 0
+#define SK_TEAM_SEEKERS 1
+#define SK_BASE_TID 1000          // a player's TID is 1000 + his number (src/acs/DEFINITIONS.acs PLAYER_BASE_TID)
+#define SK_SEEKER_CLASS 6         // classes 6-11 are the seekers' (SEEKER_CLASS_START)
+#define SK_PROBE_TID 9870         // the one MapSpot stood on a spot to ask the engine whether a bot sees that spot
+
+// what BP_Think answers (the puppet's key bits, poc/bots/mkpuppet.py)
+#define SK_K_BACK    0x80
+#define SK_K_LEFT    0x8000
+#define SK_K_JUMP    0x10000
+#define SK_K_CROUCH  0x20000
+#define SK_K_USE     0x40000
+#define SK_K_FIRE    0x80000
+#define SK_K_ALTFIRE 0x100000
+
+// skMap fields (tools/seek-build.py)
+#define SK_M_CELLS 0
+#define SK_M_X0 1
+#define SK_M_Y0 2
+#define SK_M_GW 3
+#define SK_M_GH 4
+#define SK_M_SPOT0 5
+#define SK_M_SPOTS 6
+#define SK_M_GRID0 7
+#define SK_M_PLACE0 8
+#define SK_M_PLACES 9
+#define SK_M_NEAR0 10
+#define SK_M_NEARB 11
+#define SK_M_AREA0 12
+#define SK_M_AREAS 13
+#define SK_M_GATE0 14
+#define SK_M_GATES 15
+#define SK_M_COMPS 16
+#define SK_M_ZGLOBAL 17
+#define SK_M_ZONES 18
+#define SK_M_DOOR0 19
+#define SK_M_DOORS 20
+#define SK_M_HIGH0 21
+#define SK_M_HIGHS 22
+#define SK_GF 6                   // numbers a gate in skGate: compartment, compartment, sector tag, a spot on either side, its point
+
+// the zone script's global array (maps/lib/zones.acs ZN_G_ROUND, ZN_G_LASTOPEN)
+#define SK_ZG_ROUND 1
+#define SK_ZG_LASTOPEN 40
+#define SK_ZONE_PEN 255
+
+// what a bot is doing
+#define SK_MODE_HOLD 0                 // no round, or held where the game holds seekers
+#define SK_MODE_SEARCH 1
+#define SK_MODE_CHASE 2
+#define SK_MODE_AROUND 3               // looking round the place a hider was last seen or heard
+#define SK_MODE_CAMP 4                 // a Tactician at the door it lays and watches (seek-role.acs)
+#define SK_RUN_FROM 40                 // in a chase a move of this much (of 100) or more is made at full run
+
+// ---- the numbers to tune (docs/bots-seekers.md lists them with what each does)
+#define SK_TURN_EASE 0.30         // share of the remaining turn of the view done in a tic
+#define SK_TURN_ACC 0.009         // the view's turn may grow by this much a tic (3.2 degrees): no start at full speed
+#define SK_TURN_LOOK 0.028        // most the view turns in a tic while looking about (10 degrees)
+#define SK_TURN_FIGHT 0.05         // most the view turns in a tic when it is after a hider (18 degrees)
+#define SK_USE_LATE 35            // tics a use dropped while the view was elsewhere may still be pressed, standing
+#define SK_PITCH_FIGHT 0.20        // and how far up or down it looks then (72 degrees)
+#define SK_PITCH_MAX 0.11         // the view never goes further up or down than this while it looks about (40 degrees)
+#define SK_GATE_HEIGHT 64.0         // a gate is open when its sector is this high (the walker's own test)
+#define SK_HOLD_SLACK 3           // seconds after the map's hide time at which a bot goes even if it saw no gate open
+
+// ---- the running map's data
+int skM = -2;                     // index into skLump / skMap; -2 not looked for yet, -1 none
+int skX0, skY0, skGW, skGH, skS0, skSN, skG0, skP0, skPN, skN0, skNB, skA0, skAN, skGt0, skGtN, skComps, skZG;
+int skCompMark[SK_MAXCOMP];       // 1: the compartment can be reached this tic from skCompFrom through open gates
+int skCompVia[SK_MAXCOMP];        // the gate through which it is reached (the last one on the way from skCompFrom)
+int skCompFrom = -1;
+int skCompT = -1000;
+
+// ---- the round
+int skRound;                      // 1 while a round is in progress
+int skRoundT0;                    // Timer() when it began
+int skThinks;
+int skLog;                        // hns_bot_log, read once a second
+
+// ---- per bot
+int skLastT[SK_MAXP];             // Timer() of the bot's last think (a gap = a new life)
+int skMode[SK_MAXP];
+int skViewAng[SK_MAXP];           // where it looks (the body's angle as clients see it)
+int skViewPitch[SK_MAXP];
+int skTurnV[SK_MAXP];             // the view's last turn step
+int skUse[2][SK_MAXP];            // a use dropped while the view was elsewhere: until when it is pressed late, the yaw
+int skMoveAng[SK_MAXP];           // the walker's own heading (the way the legs go)
+int skWalk[SK_MAXP];              // 1 while the walker has a destination
+int skWalkEnd[SK_MAXP];           // how its last walk ended: 2 arrived, 3 failed; 0 once read
+int skGoal[SK_MAXP];              // the spot it walks to
+int skVia[SK_MAXP];               // the spot the walker has been given: the goal, or a side of a gate on the way
+int skGoT[SK_MAXP];
+int skSpot[SK_MAXP];              // the spot it stands nearest to (looked up every few tics), -1 unknown
+int skPl[SK_MAXP];                // that spot's place
+int skPause[SK_MAXP];             // stands still until this tic
+int skLookYaw[SK_MAXP];           // what the view is turning to
+int skLookPitch[SK_MAXP];
+int skLookUntil[SK_MAXP];
+int skFidgetKeys[SK_MAXP];
+int skFidgetUntil[SK_MAXP];
+int skMyArea[SK_MAXP];            // the area it has taken on, -1 none
+
+function int sk_abs (int v) { if (v < 0) return -v; return v; }
+function int sk_min (int a, int b) { if (a < b) return a; return b; }
+function int sk_max (int a, int b) { if (a > b) return a; return b; }
+
+// the difference of two angles as a signed fixed-point turn, -0.5 .. 0.5
+function int sk_adiff (int a, int b)
+{
+	int d = (a - b) & 0xFFFF;
+	if (d >= 0.5) d -= 1.0;
+	return d;
+}
+
+function int nv (int op, int a, int b) { return ACS_NamedExecuteWithResult("NV_Call", op, a, b, 0); }
+
+// ---- the data's parts (spots and places are numbered within the running map)
+function int sk_sx (int s) { return ((skSpotXY[skS0 + s] >> 16) & 0xFFFF) + skX0; }
+function int sk_sy (int s) { return (skSpotXY[skS0 + s] & 0xFFFF) + skY0; }
+function int sk_sz (int s) { return ((skSpotZP[skS0 + s] >> 16) & 0xFFFF) - 32768; }
+function int sk_spl (int s) { return skSpotZP[skS0 + s] & 0xFFFF; }
+function int sk_prep (int pl) { return skPlace[skP0 + pl] & 0xFFFF; }
+function int sk_pleaf (int pl) { return (skPlace[skP0 + pl] >> 16) & 1; }
+function int sk_parea (int pl) { return (skPlace[skP0 + pl] >> 23) & 511; }
+function int sk_ax (int a) { return ((skAreaXY[skA0 + a] >> 16) & 0xFFFF) + skX0; }
+function int sk_ay (int a) { return (skAreaXY[skA0 + a] & 0xFFFF) + skY0; }
+function int sk_acomp (int a) { return skAreaInfo[skA0 + a] & 0xFFFF; }
+function int sk_azone (int a) { return (skAreaInfo[skA0 + a] >> 16) & 255; }
+function int sk_apl0 (int a) { return skArea[skA0 + a]; }      // an area's places are sk_apl0(a) .. sk_apl0(a + 1) - 1
+
+// Finds the running map's data: its lump name and the cell count of the navigation library the game chose.
+function int sk_init (void)
+{
+	if (skM != -2) return skM >= 0;
+	skM = -1;
+	int cells = nv(8, 0, 0);
+	str lump = StrParam(n:PRINTNAME_LEVEL);
+	for (int m = 0; m < SK_MAPS; m++)
+	{
+		if (StrICmp(lump, skLump[m]) || skMap[m * SK_MF + SK_M_CELLS] != cells) continue;
+		skM = m;
+		break;
+	}
+	if (skM < 0)
+	{
+		Log(s:"HNSBOTS ", s:lump, s:": no search data for this map (navigation cells ", d:cells, s:"): the bots stand still");
+		return 0;
+	}
+	int b = skM * SK_MF;
+	skX0 = skMap[b + SK_M_X0]; skY0 = skMap[b + SK_M_Y0];
+	skGW = skMap[b + SK_M_GW]; skGH = skMap[b + SK_M_GH];
+	skS0 = skMap[b + SK_M_SPOT0]; skSN = skMap[b + SK_M_SPOTS]; skG0 = skMap[b + SK_M_GRID0];
+	skP0 = skMap[b + SK_M_PLACE0]; skPN = skMap[b + SK_M_PLACES];
+	skN0 = skMap[b + SK_M_NEAR0]; skNB = skMap[b + SK_M_NEARB];
+	skA0 = skMap[b + SK_M_AREA0]; skAN = skMap[b + SK_M_AREAS];
+	skGt0 = skMap[b + SK_M_GATE0]; skGtN = skMap[b + SK_M_GATES];
+	skComps = skMap[b + SK_M_COMPS]; skZG = skMap[b + SK_M_ZGLOBAL];
+	Log(s:"HNSBOTS ", s:lump, s:": ", d:skSN, s:" spots, ", d:skPN, s:" places, ", d:skAN, s:" areas, ", d:skGtN, s:" gates");
+	return 1;
+}
+
+// The spot nearest a point (map units): the point's 256-unit grid cell first, the eight round it when that holds
+// nothing near. A spot on another storey counts as four times its height difference further away.
+function int sk_spot_at (int x, int y, int z)
+{
+	int gx = (x - skX0) >> 8, gy = (y - skY0) >> 8;
+	int best = -1, bd = 0x7FFFFFFF;
+	for (int ring = 0; ring < 2; ring++)
+	{
+		for (int j = gy - ring; j <= gy + ring; j++)
+		{
+			if (j < 0 || j >= skGH) continue;
+			for (int i = gx - ring; i <= gx + ring; i++)
+			{
+				if (i < 0 || i >= skGW || (ring == 1 && i == gx && j == gy)) continue;
+				int g = skG0 + i + j * skGW;
+				for (int s = skGrid[g]; s < skGrid[g + 1]; s++)
+				{
+					int d = sk_abs(sk_sx(s) - x) + sk_abs(sk_sy(s) - y) + 4 * sk_abs(sk_sz(s) - z);
+					if (d < bd) { bd = d; best = s; }
+				}
+			}
+		}
+		if (bd < 150) break;
+	}
+	return best;
+}
+
+// Gate i of skGate open now, read as docs/bots-nav.md "Reading a gate's state" says for every reader. Its word
+// (tools/nav-build.py gate_word): its sector tag (bits 0-14) and, from the zone table (bit 15), the plane that moves
+// (bit 16: the floor) and its open height (bits 17-31, + 16384). Open once that plane is there (a floor gate leaves
+// a tall gap while it is shut); without a row, when the sector is SK_GATE_HEIGHT high. Both planes are read at the
+// gate's own point (nvX[NV_GXY + g], as nvXY; 0: at 0, 0): DEATHROW's sloped break wall (tag 60) read at (0, 0) was
+// shut, ceiling under its floor, though seekers stood on it, and they refused every place behind it for the rest of
+// the round.
+function int sk_gate_open (int i)
+{
+	int w = skGate[i * SK_GF + 2], v = skGate[i * SK_GF + 5];
+	int tag = w & 0x7FFF;
+	if (!tag) return 1;
+	int x = 0, y = 0;
+	if (v) { x = ((v >> 16) & 0xFFFF) + skX0; y = (v & 0xFFFF) + skY0; }
+	if (w & 0x8000)
+	{
+		int at = ((w >> 17) & 0x7FFF) - 16384;
+		if (w & 0x10000) return GetSectorFloorZ(tag, x, y) <= (at + 2) << 16;
+		return GetSectorCeilingZ(tag, x, y) >= (at - 2) << 16;
+	}
+	return GetSectorCeilingZ(tag, x, y) - GetSectorFloorZ(tag, x, y) >= SK_GATE_HEIGHT;
+}
+
+// The lower gear room is behind a break wall. Its floor plate is on this side of the wall.
+// A chase must ask for the plate before filtering out goals behind shut gates.
+function int sk_gear_plate (int x, int y)
+{
+	if (skM < 0) return -1;
+	if (StrICmp(skLump[skM], "DEATHROW")) return -1;
+	if (x < 800 || x > 1200 || y >= -720 || y <= -1300 || (GetActorY(0) >> 16) <= -720) return -1;
+	int wall = 0;
+	for (int gatei = skGt0; gatei < skGt0 + skGtN; gatei++)
+	{
+		int tag = skGate[gatei * SK_GF + 2] & 0x7FFF;
+		if (tag == 59 || tag == 60)
+		{
+			wall = 1;
+			if (sk_gate_open(gatei)) return -1; // the two passages lead to the same compartment
+		}
+	}
+	if (wall) return sk_spot_at(1096, -664, 82);
+	return -1;
+}
+
+// Marks the compartments that can be reached from one through the gates that stand open now (kept for a second).
+function void sk_comps (int from)
+{
+	int t = Timer(), i;
+	if (from == skCompFrom && t - skCompT < 35 && t >= skCompT) return;
+	skCompFrom = from; skCompT = t;
+	for (i = 0; i < skComps; i++) skCompMark[i] = 0;
+	if (from < 0 || from >= skComps) return;
+	skCompMark[from] = 1;
+	int changed = 1;
+	while (changed)
+	{
+		changed = 0;
+		for (i = skGt0; i < skGt0 + skGtN; i++)
+		{
+			int a = skGate[i * SK_GF], b = skGate[i * SK_GF + 1];
+			if (skCompMark[a] == skCompMark[b] || !sk_gate_open(i)) continue;
+			if (skCompMark[a]) skCompVia[b] = i; else skCompVia[a] = i;
+			skCompMark[a] = 1; skCompMark[b] = 1;
+			changed = 1;
+		}
+	}
+}
+
+// How many gates lead out of a compartment, and how many of them stand open.
+function int sk_comp_gates (int comp, int onlyOpen)
+{
+	int n = 0;
+	for (int i = skGt0; i < skGt0 + skGtN; i++)
+	{
+		if (skGate[i * SK_GF] != comp && skGate[i * SK_GF + 1] != comp) continue;
+		if (!onlyOpen || sk_gate_open(i)) n++;
+	}
+	return n;
+}
+
+// May the seekers search this area in this round? Its compartment must be reachable (sk_comps first), and on a
+// zone map its zone must be one of the round's open zones: the zone script writes the round number into its
+// global array for every open zone (ZN_Begin); in warm-up every zone is open. A pen is never searched.
+function int sk_area_open (int a)
+{
+	if (!skCompMark[sk_acomp(a)]) return 0;
+	int z = sk_azone(a);
+	if (z == SK_ZONE_PEN) return 0;
+	if (!skZG || !z || !skRound) return 1;
+	return sk_zone_global(skZG, SK_ZG_LASTOPEN + z - 1) == sk_zone_global(skZG, SK_ZG_ROUND);
+}
+
+// ---- the view and the walk
+
+// Turns the view toward a yaw and a pitch: eased, never faster than maxStep a tic, and never from standing to
+// full speed in one tic. No snap, whatever is asked.
+function void sk_view (int p, int yaw, int pitch, int maxStep, int maxPitch)
+{
+	int diff = sk_adiff(yaw, skViewAng[p]);
+	int step = FixedMul(diff, SK_TURN_EASE);
+	int lim = sk_abs(skTurnV[p]) + SK_TURN_ACC;
+	if (lim > maxStep) lim = maxStep;
+	if (sk_abs(diff) < 0.003) step = diff;
+	if (step > lim) step = lim;
+	if (step < -lim) step = -lim;
+	skTurnV[p] = step;
+	skViewAng[p] = (skViewAng[p] + step) & 0xFFFF;
+	if (pitch > maxPitch) pitch = maxPitch;
+	if (pitch < -maxPitch) pitch = -maxPitch;
+	skViewPitch[p] += FixedMul(pitch - skViewPitch[p], 0.2);
+}
+
+// The next leg of the walk to skGoal. The walker plans the shortest way and does not know which script gates are
+// shut (it waits at one, then gives up), so a goal in another compartment is walked to gate by gate, through the
+// gates that stand open now: to the near side of the next gate, through it to its far side, then on.
+// 0 when there is no way (no open gates lead there, or the navigation data has no route).
+// arrived: the walker has just brought the bot to skVia (it calls a spot reached from some way off).
+function int sk_leg (int p, int arrived)
+{
+	int goal = skGoal[p], via = goal;
+	int here = skVia[p];
+	// Death Row's gear-room wall (tags 59/60) opens when a player steps on the plate east of it.
+	// A route straight at the wall waits there until it fails. Visit the plate first when the target
+	// is south of the wall and the seeker is still on its north side.
+	int plate = sk_gear_plate(sk_sx(goal), sk_sy(goal));
+	if (plate >= 0)
+	{
+		if (!nv(2, p, skSpotCell[skS0 + plate])) return 0;
+		skVia[p] = plate; skWalk[p] = 1;
+		return 1;
+	}
+	// Arrived, it stands at the spot it was sent to. The spot nearest its body can be the other side's: in a pen door
+	// the far side's spot is the doorway cell, and the nearest spot was the pen's, so it was sent back in, then out
+	// again, every few tics for good, and the seekers behind it could not pass (TARNHILL's prison pen, 2026-12-09).
+	if (!arrived)
+	{
+		int bx = GetActorX(0) >> 16, by = GetActorY(0) >> 16, bz = GetActorZ(0) >> 16;
+		here = sk_spot_at(bx, by, bz);
+		// Still on the spot it last walked to: that one. Beside a shut pen door the nearest spot is the doorway's, in
+		// the pen's compartment, and every place read as no way (a seeker 127 s outside TARNHILL's Power Station pen
+		// door after searching the place there, 2026-12-09). Nested ifs: acc's && does not short-circuit.
+		int v = skVia[p];
+		if (v >= 0)
+			if (sk_abs(sk_sx(v) - bx) + sk_abs(sk_sy(v) - by) < 48)
+				if (sk_abs(sk_sz(v) - bz) < 32) here = v;
+	}
+	if (here >= 0 && skGtN)
+	{
+		int mine = sk_acomp(sk_parea(sk_spl(here))), theirs = sk_acomp(sk_parea(sk_spl(goal)));
+		if (mine != theirs)
+		{
+			sk_comps(mine);
+			if (!skCompMark[theirs]) return 0;
+			int c = theirs, g = -1, guard = 0;
+			while (c != mine && guard++ < SK_MAXCOMP)
+			{
+				g = skCompVia[c];
+				if (skGate[g * SK_GF] == c) c = skGate[g * SK_GF + 1]; else c = skGate[g * SK_GF];
+			}
+			if (c != mine || g < 0) return 0;
+			int near = skGate[g * SK_GF + 3], far = skGate[g * SK_GF + 4];
+			if (skGate[g * SK_GF] != mine) { near = far; far = skGate[g * SK_GF + 3]; }
+			via = far;
+			if (arrived)
+			{
+				if (skVia[p] != near) via = near;
+			}
+			else if (sk_abs(sk_sx(near) - (GetActorX(0) >> 16)) + sk_abs(sk_sy(near) - (GetActorY(0) >> 16)) > 100) via = near;
+		}
+	}
+	if (!nv(2, p, skSpotCell[skS0 + via])) return 0;
+	skVia[p] = via;
+	skWalk[p] = 1;
+	return 1;
+}
+
+// Sends the bot (the activator) to a spot. 0 when there is no way there.
+function int sk_go (int p, int spot)
+{
+	if (spot < 0) return 0;
+	if (!skWalk[p]) skMoveAng[p] = skViewAng[p];        // it sets off the way it looks
+	int was = skGoal[p];
+	skGoal[p] = spot;
+	if (!sk_leg(p, 0)) { skGoal[p] = was; return 0; }
+	skWalkEnd[p] = 0;
+	skGoT[p] = Timer();
+	return 1;
+}
+
+function void sk_stop (int p)
+{
+	if (skWalk[p]) nv(9, p, 0);
+	skWalk[p] = 0;
+}
+
+// The keys of this tic. The walker steers with a heading of its own (skMoveAng: it reads and sets the body's
+// angle, so the body is given that heading for the call); then the body gets the view, and the walker's forward
+// and sidestep are turned into the forward and strafe that carry the bot the same way while it looks elsewhere.
+function int sk_move (int p, int extra)
+{
+	int keys = 0;
+	if (skWalk[p])
+	{
+		SetActorAngle(0, skMoveAng[p]);
+		keys = nv(1, 0, 0);
+		if (keys < 0) keys = 0;
+		skMoveAng[p] = GetActorAngle(0);
+		int st = nv(4, p, 0);
+		if (st != 1)
+		{
+			skWalk[p] = 0;
+			// ACC's && and || work out both sides whatever the first is: a call that does something stands in an if of its own
+			int more = 0;
+			if (st == 2)
+				if (skVia[p] != skGoal[p]) more = sk_leg(p, 1);                  // at a gate: the next leg
+			if (!more) skWalkEnd[p] = st;
+		}
+	}
+	if (sk_down_legs(p)) keys &= ~SK_K_JUMP;         // off a high place the way down's legs, not the walker's (sk_down_keys)
+	int d = sk_adiff(skMoveAng[p], skViewAng[p]);
+	// use works along the view (p_map.cpp:5501): pressed while looking elsewhere it would miss the door. The key is
+	// dropped and the bot faces the way it walks for a while; the walker presses it again a second later.
+	if ((keys & SK_K_USE) && sk_abs(d) > 0.02)
+	{
+		keys &= ~SK_K_USE;
+		skLookYaw[p] = skMoveAng[p]; skLookPitch[p] = 0; skLookUntil[p] = Timer() + 50;
+		skUse[0][p] = Timer() + SK_USE_LATE; skUse[1][p] = skMoveAng[p];
+	}
+	// The dropped use is pressed late, standing, once the view has come round to the switch. The walker counted it
+	// pressed and only tried again NL_REPRESS tics later, from the walk back to the stand point: a seeker that was
+	// looking about pressed DEATHROW's access panel three times, 2 s apart, before its door opened (2026-12-10).
+	else if (skUse[0][p])
+	{
+		if (Timer() > skUse[0][p]) skUse[0][p] = 0;
+		else
+		{
+			skLookYaw[p] = skUse[1][p]; skLookPitch[p] = 0; skLookUntil[p] = Timer() + 10;
+			keys &= ~0xFFFF;
+			if (sk_abs(sk_adiff(skUse[1][p], skViewAng[p])) <= 0.02) { keys |= SK_K_USE; skUse[0][p] = 0; }
+		}
+	}
+	SetActorAngle(0, skViewAng[p]);
+	SetActorPitch(0, skViewPitch[p]);
+	int f = keys & 127, s = (keys >> 8) & 127;
+	if (keys & SK_K_BACK) f = -f;
+	if (keys & SK_K_LEFT) s = -s;
+	keys &= ~0xFFFF;
+	if (extra & 0xFFFF)                                  // keys of the bot's own (a shuffle, a strafe in a fight)
+	{
+		int ef = extra & 127, es = (extra >> 8) & 127;
+		if (extra & SK_K_BACK) ef = -ef;
+		if (extra & SK_K_LEFT) es = -es;
+		f = ef; s = es; d = 0;
+	}
+	int f2 = (f * cos(d) + s * sin(d)) >> 16;
+	int s2 = (s * cos(d) - f * sin(d)) >> 16;
+	if (f2 > 100) f2 = 100;
+	if (f2 < -100) f2 = -100;
+	if (s2 > 100) s2 = 100;
+	if (s2 < -100) s2 = -100;
+	// Chasing (the hider in sight, or on the way to where he was last seen) the bot runs flat out, as a player holding
+	// run does. The engine moves a bot's forward value under 0x3200 (a speed under 100) by the class's walk factor and
+	// a full one by its run factor (botcommands.cpp:1165-1178, p_user.cpp:2278-2299; sideways the run factor starts
+	// at 80): the Berserker's are 0.50 and 1.25, so a chase steered at 99 went at two fifths of his run (2026-12-09).
+	if (skMode[p] == SK_MODE_CHASE)
+	{
+		if (f2 >= SK_RUN_FROM) f2 = 100;
+		if (f2 <= -SK_RUN_FROM) f2 = -100;
+		if (s2 >= SK_RUN_FROM) s2 = 100;
+		if (s2 <= -SK_RUN_FROM) s2 = -100;
+	}
+	if (f2 < 0) keys |= SK_K_BACK | -f2; else keys |= f2;
+	if (s2 < 0) keys |= SK_K_LEFT | (-s2 << 8); else keys |= s2 << 8;
+	return keys | (extra & ~0xFFFF);
+}
+
+// ---- round flow
+
+// Is the bot let out? Where the map holds seekers behind gates (HNSQUAD's hub, a zone map's pen) it is out when
+// a gate of its compartment stands open. A pen whose door the data does not know, and a map that holds nobody,
+// go by the clock: the map's hide time, or hns_bot_headstart seconds.
+function int sk_released (int p, int t)
+{
+	if (skPl[p] < 0) return 0;
+	int a = sk_parea(skPl[p]);
+	int comp = sk_acomp(a);
+	int secs = (t - skRoundT0) / 35;
+	int hide = sk_max(GetCVar("hns_zone_hidetime"), GetCVar("hns_quad_hidetime"));
+	if (sk_comp_gates(comp, 0) > 0)
+	{
+		if (sk_comp_gates(comp, 1) > 0) return 1;
+		return secs >= sk_max(hide, 10) + SK_HOLD_SLACK;
+	}
+	if (sk_azone(a) == SK_ZONE_PEN) return secs >= sk_max(hide, 1) + 1;
+	return secs >= GetCVar("hns_bot_headstart");
+}
+
+// Held: it stands where the game put it, looks about, and now and then shifts its feet or hops, as waiting
+// people do. It takes steps only where the map keeps it in (behind gates or in a pen).
+function int sk_hold (int p, int t)
+{
+	int keys = 0;
+	if (t >= skLookUntil[p])
+	{
+		skLookYaw[p] = (skViewAng[p] + Random(-0.3, 0.3)) & 0xFFFF;
+		skLookPitch[p] = Random(-0.02, 0.03);
+		skLookUntil[p] = t + Random(30, 130);
+		int penned = 0;
+		if (skPl[p] >= 0)
+		{
+			int a = sk_parea(skPl[p]);
+			penned = sk_comp_gates(sk_acomp(a), 0) > 0 || sk_azone(a) == SK_ZONE_PEN;
+		}
+		int dice = Random(0, 9);
+		if (penned && skRound && dice < 3)
+		{
+			skFidgetKeys[p] = Random(35, 70);
+			if (dice == 0) skFidgetKeys[p] = (Random(40, 70) << 8) | (Random(0, 1) * SK_K_LEFT);
+			skFidgetUntil[p] = t + Random(5, 12);
+		}
+		else if (skRound && dice == 9) { skFidgetKeys[p] = SK_K_JUMP; skFidgetUntil[p] = t + 2; }
+	}
+	sk_view(p, skLookYaw[p], skLookPitch[p], SK_TURN_LOOK, SK_PITCH_MAX);
+	if (t < skFidgetUntil[p]) keys = skFidgetKeys[p];
+	return keys;
+}
+
+#include "seek-search.acs"
+#include "seek-sense.acs"
+#include "seek-ability.acs"
+#include "seek-fight.acs"
+#include "seek-role.acs"
+#include "seek-high.acs"
+#include "seek-grapple.acs"
+
+function void sk_reset (int p)
+{
+	if (skWalk[p]) nv(9, p, 0);
+	skWalk[p] = 0; skWalkEnd[p] = 0;
+	skMode[p] = SK_MODE_HOLD;
+	skViewAng[p] = GetActorAngle(0); skViewPitch[p] = 0; skTurnV[p] = 0;
+	skMoveAng[p] = skViewAng[p];
+	skLookYaw[p] = skViewAng[p]; skLookPitch[p] = 0; skLookUntil[p] = Timer() + Random(10, 60);
+	skSpot[p] = -1; skPl[p] = -1;
+	skPause[p] = 0; skFidgetUntil[p] = 0;
+	skMyArea[p] = -1; skLastArea[p] = -1;
+	skTgt[p] = -1; skThor[p] = 0; skPatrol[p] = 0; skLookKind[p] = 0;
+	skFoe[p] = -1; skNoticeWho[p] = -1; skHearE[p] = -1; skHeardN[p] = skSndN; skAlertUntil[p] = 0;
+	for (int h = 0; h < SK_MAXP; h++) { skAw[p][h] = 0; skInView[p][h] = 0; }
+	sk_role_reset(p);
+	sk_vm_reset(p);
+}
+
+// Off the walk data: every SK_OFF_EVERY tics, a bot on its feet in a round looks whether a nav cell is under it
+// (NV_Call op 11) and counts the tics it stands off the data, and of them the tics it stood still (less than
+// SK_OFF_STILL units moved since the last look). The round's sums are logged as SKOFFSUM; SKOFFSTILL names a bot
+// that has stood still off the data for a second, once per stop, with what steered it.
+#define SK_OFF_EVERY 4
+#define SK_OFF_STILL 4
+
+function void sk_off_tick (int p, int t)
+{
+	if ((t + p) % SK_OFF_EVERY) return;
+	if (skMode[p] == SK_MODE_HOLD) { skAb[AB_OFFT][p] = 0; return; }
+	if (GetActorZ(0) - GetActorFloorZ(0) > 2.0) return;           // in the air: a jump, a fall or a flight
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16;
+	int still = sk_abs(x - skAb[AB_OX][p]) + sk_abs(y - skAb[AB_OY][p]) < SK_OFF_STILL;
+	skAb[AB_OX][p] = x; skAb[AB_OY][p] = y;
+	if (ACS_NamedExecuteWithResult("NV_Call", 11, x, y, GetActorZ(0) >> 16) >= 0)
+	{
+		if (skAb[AB_OFFT][p]) if (skAb[AB_OL][p] > 0)              // steered itself back (seek-ability.acs sk_off_back): on the data
+			if (skLog) Log(s:"SKOFFON ", d:t, s:" p", d:p, s:" at ", d:x, s:" ", d:y, s:" ", d:GetActorZ(0) >> 16, s:" after ", d:t - skAb[AB_OL][p]);
+		skAb[AB_OFFT][p] = 0; skAb[AB_OFFS][p] &= 0xFFFF; skAb[AB_OL][p] = 0;
+		return;
+	}
+	if (!skAb[AB_OFFT][p]) skAb[AB_OFFT][p] = t;
+	skAb[AB_OFF][p] += SK_OFF_EVERY;
+	if (!still) { skAb[AB_OFFS][p] &= 0xFFFF; return; }
+	skAb[AB_OFFS][p] += SK_OFF_EVERY;
+	// the high half: tics of this stop, so SKOFFSTILL is logged once a stop reaches 36 tics
+	skAb[AB_OFFS][p] += SK_OFF_EVERY << 16;
+	if ((skAb[AB_OFFS][p] >> 16) == 36)
+		if (skLog) Log(s:"SKOFFSTILL ", d:t, s:" p", d:p, s:" at ", d:x, s:" ", d:y, s:" ", d:GetActorZ(0) >> 16, s:" mode ", d:skMode[p],
+			s:" foe ", d:skFoe[p], s:" walk ", d:skWalk[p], s:" vm ", d:skAb[AB_VM][p], s:" down ", d:skAb[AB_DS][p], s:" high ", d:skAb[AB_HP][p],
+			s:" jet ", d:skRo[RO_JET][p], s:" off ", d:(t - skAb[AB_OFFT][p]));
+}
+
+// The round's off-data sums, one line per seeker bot that stood off the data or fired at a hider it saw.
+function void sk_off_log (int t)
+{
+	for (int p = 0; p < SK_MAXP; p++)
+		if (skAb[AB_OFF][p] || skAb[AB_FIRE][p])
+			Log(s:"SKOFFSUM ", d:t, s:" p", d:p, s:" class ", d:PlayerClass(p), s:" off ", d:skAb[AB_OFF][p], s:" still ", d:skAb[AB_OFFS][p] & 0xFFFF,
+				s:" fire ", d:skAb[AB_FIRE][p], s:" round ", d:(t - skRoundT0) / 35);
+}
+
+function void sk_off_reset (void)
+{
+	for (int p = 0; p < SK_MAXP; p++) { skAb[AB_OFF][p] = 0; skAb[AB_OFFS][p] = 0; skAb[AB_OFFT][p] = 0; skAb[AB_FIRE][p] = 0; }
+}
+
+function int sk_seeker (int p, int t)
+{
+	int keys = 0;
+	sk_off_tick(p, t);
+	if (((t + p) & 7) == 0 || skPl[p] < 0)
+	{
+		int s = sk_spot_at(GetActorX(0) >> 16, GetActorY(0) >> 16, GetActorZ(0) >> 16);
+		if (s >= 0)
+		{
+			skSpot[p] = s; skPl[p] = sk_spl(s);
+			// The nearest spot can be in another room. Count a visit only when the seeker is at this spot.
+			int d = sk_abs(sk_sx(s) - (GetActorX(0) >> 16)) + sk_abs(sk_sy(s) - (GetActorY(0) >> 16));
+			if (d < 72 && sk_abs(sk_sz(s) - (GetActorZ(0) >> 16)) < 32) skVisited[skPl[p]] = t;
+		}
+	}
+	if (!skRound && skMode[p] != SK_MODE_HOLD) { sk_stop(p); skMode[p] = SK_MODE_HOLD; }
+	switch (skMode[p])
+	{
+	case SK_MODE_HOLD:
+		if (skRound && sk_released(p, t))
+		{
+			skMode[p] = SK_MODE_SEARCH;
+			skFidgetUntil[p] = 0;
+			skPause[p] = t + Random(0, 25);          // not all in the same tic
+			sk_seen_hold(p, t);
+			if (skLog) Log(s:"SKOUT ", d:t, s:" p", d:p, s:" after ", d:(t - skRoundT0) / 35, s:" s");
+		}
+		else keys = sk_hold(p, t);
+		break;
+	case SK_MODE_SEARCH:
+		sk_sense(p, t);
+		sk_hear(p, t);
+		if (skMode[p] == SK_MODE_SEARCH)
+		{
+			if (sk_term_recharge(p, t)) keys = skAb[AB_KEYS][p]; // a Terminator with an empty rifle stands to recharge (seek-ability.acs)
+			else if (sk_high(p, t)) keys = skAb[AB_KEYS][p];     // up its class's way to look at a high place (seek-high.acs)
+			else if (sk_vm_down(p, t, 0)) keys = skAb[AB_KEYS][p];  // off a ledge it went up onto (seek-ability.acs)
+			else if (sk_off_back(p, t)) keys = skAb[AB_KEYS][p]; // stood off the walk data: back onto it (seek-ability.acs)
+			else if (!sk_role_search(p, t)) sk_search(p, t);     // the role may steer instead (seek-role.acs)
+		}
+		break;
+	case SK_MODE_AROUND:
+		sk_sense(p, t);
+		sk_hear(p, t);
+		if (skMode[p] == SK_MODE_AROUND)
+		{
+			if (sk_term_recharge(p, t)) keys = skAb[AB_KEYS][p];
+			else if (sk_vm_down(p, t, 0)) keys = skAb[AB_KEYS][p];
+			else if (sk_off_back(p, t)) keys = skAb[AB_KEYS][p];
+			else if (!sk_role_around(p, t)) sk_around(p, t);
+		}
+		break;
+	case SK_MODE_CAMP:
+		sk_radar_busy(p, t);
+		sk_sense(p, t);
+		if (skMode[p] == SK_MODE_CAMP) keys = sk_camp(p, t);
+		break;
+	case SK_MODE_CHASE:
+		sk_radar_busy(p, t);
+		keys = sk_chase(p, t);
+		break;
+	}
+	keys = sk_down_keys(p, t, keys);                // off a high place: its legs (seek-ability.acs)
+	keys = sk_term_keys(p, t, keys);                // the Terminator's rifle: never the grenade (seek-ability.acs)
+	keys = sk_role_keys(p, t, keys);
+	return sk_move(p, keys);
+}
+
+function int sk_is_seeker_bot (int p)
+{
+	return PlayerInGame(p) && PlayerIsBot(p) && GetPlayerInfo(p, PLAYERINFO_TEAM) == SK_TEAM_SEEKERS;
+}
+
+// A seeker bot the roster counts: alive, or dead and waiting for the next round. PlayerInGame is not asked: it is
+// false for every spectating player, a dead one included (Zandronum 3.2.1 p_acs.cpp 12210), and a count by it adds
+// a bot for every seeker that dies.
+function int sk_is_roster_bot (int p)
+{
+	return PlayerIsBot(p) && GetPlayerInfo(p, PLAYERINFO_TEAM) == SK_TEAM_SEEKERS;
+}
+
+#include "seek-test.acs"
+
+// The puppet's bot script runs this every tic with the bot's body as activator and presses what it answers.
+script "BP_Think" (void)
+{
+	int p = PlayerNumber();
+	skThinks++;
+	// A dead spectator's body has health and flies: it is not steered (a telefragged seeker walked on as one and stood on
+	// another seeker's head for four minutes, TARNHILL 2026-12-09).
+	if (p < 0 || p >= SK_MAXP || GetActorProperty(0, APROP_Health) <= 0 || PlayerIsSpectator(p) || !sk_init()) { SetResultValue(0); terminate; }
+	int t = Timer();
+	if (skLastT[p] != t - 1) sk_reset(p);
+	skLastT[p] = t;
+	int keys = 0;
+	if (GetPlayerInfo(p, PLAYERINFO_TEAM) == SK_TEAM_SEEKERS) keys = sk_seeker(p, t);
+	else keys = sk_scripted(p, t);
+	SetResultValue(keys);
+}
+
+// ---- the roster: hns_bot_seekers seeker bots are kept in the game
+
+#define SK_CLASS_N 6
+#define SK_PER_CLASS 20          // bots/BOTINFO.txt: Hunter .. Hunter20, and the same for the other classes in play
+#define SK_NAMES 120             // SK_PER_CLASS * SK_CLASS_N. Row r, class c (0 Hunter .. 5 Tactician) is index r * 6 + c.
+// The Polymorphist is disabled: only his first four names are real, and the roster never picks him (perClass[4]).
+str skNames[SK_NAMES] = {
+	"Hunter", "Scouter", "Berserker", "Terminator", "Polymorphist", "Tactician",
+	"Hunter2", "Scouter2", "Berserker2", "Terminator2", "Polymorphist2", "Tactician2",
+	"Hunter3", "Scouter3", "Berserker3", "Terminator3", "Polymorphist3", "Tactician3",
+	"Hunter4", "Scouter4", "Berserker4", "Terminator4", "Polymorphist4", "Tactician4",
+	"Hunter5", "Scouter5", "Berserker5", "Terminator5", "", "Tactician5",
+	"Hunter6", "Scouter6", "Berserker6", "Terminator6", "", "Tactician6",
+	"Hunter7", "Scouter7", "Berserker7", "Terminator7", "", "Tactician7",
+	"Hunter8", "Scouter8", "Berserker8", "Terminator8", "", "Tactician8",
+	"Hunter9", "Scouter9", "Berserker9", "Terminator9", "", "Tactician9",
+	"Hunter10", "Scouter10", "Berserker10", "Terminator10", "", "Tactician10",
+	"Hunter11", "Scouter11", "Berserker11", "Terminator11", "", "Tactician11",
+	"Hunter12", "Scouter12", "Berserker12", "Terminator12", "", "Tactician12",
+	"Hunter13", "Scouter13", "Berserker13", "Terminator13", "", "Tactician13",
+	"Hunter14", "Scouter14", "Berserker14", "Terminator14", "", "Tactician14",
+	"Hunter15", "Scouter15", "Berserker15", "Terminator15", "", "Tactician15",
+	"Hunter16", "Scouter16", "Berserker16", "Terminator16", "", "Tactician16",
+	"Hunter17", "Scouter17", "Berserker17", "Terminator17", "", "Tactician17",
+	"Hunter18", "Scouter18", "Berserker18", "Terminator18", "", "Tactician18",
+	"Hunter19", "Scouter19", "Berserker19", "Terminator19", "", "Tactician19",
+	"Hunter20", "Scouter20", "Berserker20", "Terminator20", "", "Tactician20" };
+
+// The first free name of class pick (0 Hunter .. 5 Tactician) that nobody in the game has. 1 when a bot joined.
+function int sk_add_class (int pick, int have, int want)
+{
+	int i, p, taken, ok;
+	str name;
+	for (i = 0; i < SK_PER_CLASS; i++)
+	{
+		name = skNames[i * SK_CLASS_N + pick];
+		if (StrLen(name) == 0) continue;
+		taken = 0;
+		for (p = 0; p < SK_MAXP; p++)
+			if ((PlayerInGame(p) || PlayerIsBot(p)) && !StrICmp(StrParam(n:p + 1), name)) taken = 1;
+		if (taken) continue;
+		ok = AddBot(name, SK_TEAM_SEEKERS);
+		Log(s:"HNSBOTS added seeker bot ", s:name, s:" (", d:have + 1, s:" of ", d:want, s:"): ", d:ok);
+		return 1;
+	}
+	return 0;
+}
+
+// Takes out the seeker bot of this class in the highest player slot (the same slot the old roster dropped).
+function void sk_drop_class (int which)
+{
+	int p, last;
+	last = -1;
+	for (p = 0; p < SK_MAXP; p++)
+		if (sk_is_roster_bot(p) && PlayerClass(p) - SK_SEEKER_CLASS == which) last = p;
+	if (last >= 0) RemoveBot(StrParam(n:last + 1));
+}
+
+// hns_bot_classes 1: hns_bot_hunter and the other four counts are the roster (tools/play.sh's class flags).
+// A class over its count loses a bot at once. Between rounds, a class under its count gains one, the
+// furthest under first. The Polymorphist stays at 0. Counts are never negative on the command line:
+// C_ParseCmdLineParams stops a +cvar's value at the next argument that starts with - or + (c_dispatch.cpp).
+function void sk_roster_fixed (int want, int have)
+{
+	int quota[6];
+	int perClass[6];
+	int p, i, c, n, over, under, most, ties, worst, best, fullest, state;
+	quota[0] = GetCVar("hns_bot_hunter");
+	quota[1] = GetCVar("hns_bot_scouter");
+	quota[2] = GetCVar("hns_bot_berserker");
+	quota[3] = GetCVar("hns_bot_terminator");
+	quota[4] = 0;
+	quota[5] = GetCVar("hns_bot_tactician");
+	for (i = 0; i < 6; i++)
+	{
+		perClass[i] = 0;
+		if (quota[i] < 0) quota[i] = 0;
+	}
+	for (p = 0; p < SK_MAXP; p++)
+	{
+		if (!sk_is_roster_bot(p)) continue;
+		c = PlayerClass(p) - SK_SEEKER_CLASS;
+		if (c >= 0 && c < 6) perClass[c]++;
+	}
+	over = 0; worst = -1; ties = 0;
+	for (i = 0; i < 6; i++)
+	{
+		n = perClass[i] - quota[i];
+		if (n > over) { over = n; worst = i; ties = 1; }
+		else if (n == over && n > 0) { ties++; if (Random(0, ties - 1) == 0) worst = i; }
+	}
+	if (worst >= 0) { sk_drop_class(worst); return; }
+	if (have > want)
+	{
+		most = -1; fullest = 0; ties = 0;
+		for (i = 0; i < 6; i++)
+		{
+			if (perClass[i] > most) { most = perClass[i]; fullest = i; ties = 1; }
+			else if (perClass[i] == most && most > 0) { ties++; if (Random(0, ties - 1) == 0) fullest = i; }
+		}
+		if (most > 0) sk_drop_class(fullest);
+		return;
+	}
+	if (have >= want) return;
+	state = GetGamemodeState();
+	if (state == GAMESTATE_INPROGRESS || state == GAMESTATE_INRESULTSEQUENCE) return;
+	under = 0; best = -1; ties = 0;
+	for (i = 0; i < 6; i++)
+	{
+		n = quota[i] - perClass[i];
+		if (n > under) { under = n; best = i; ties = 1; }
+		else if (n == under && n > 0) { ties++; if (Random(0, ties - 1) == 0) best = i; }
+	}
+	if (best >= 0) sk_add_class(best, have, want);
+}
+
+// One bot a second is added or taken away until the seeking team has hns_bot_seekers bots. Bots are added between
+// rounds only: a player who joins while a round runs or its result is shown is made a spectator without a team
+// (Zandronum 3.2.1 gamemode.cpp 1015, bots.cpp 1977-1981), whom the count would never see. With hns_bot_classes 0
+// a new bot takes a class at random among those the fewest seeker bots play. With hns_bot_classes 1 the five
+// class counts say how many of each. Either way it takes the first of that class's names nobody in the game has.
+function void sk_roster (void)
+{
+	int want = GetCVar("hns_bot_seekers");
+	if (want < 0 || (want == 0 && !GetCVar("hns_bot_manage"))) return;
+	int have = 0, p, i, last = -1;
+	int perClass[6] = { 0, 0, 0, 0, 0, 0 };
+	for (p = 0; p < SK_MAXP; p++)
+	{
+		if (!sk_is_roster_bot(p)) continue;
+		have++; last = p;
+		int c = PlayerClass(p) - SK_SEEKER_CLASS;
+		if (c >= 0 && c < 6) perClass[c]++;
+	}
+	if (GetCVar("hns_bot_classes")) { sk_roster_fixed(want, have); return; }
+	if (have > want && last >= 0) { RemoveBot(StrParam(n:last + 1)); return; }
+	if (have >= want) return;
+	int state = GetGamemodeState();
+	if (state == GAMESTATE_INPROGRESS || state == GAMESTATE_INRESULTSEQUENCE) return;
+	perClass[4] = 999; // the Polymorphist is disabled (2026-12-10, KEYCONF): his bots are out of BOTINFO, so never picked
+	int least = 999;
+	for (i = 0; i < 6; i++) if (perClass[i] < least) least = perClass[i];
+	int pick = Random(0, 5);
+	while (perClass[pick] != least) pick = (pick + 1) % 6;
+	sk_add_class(pick, have, want);
+}
+
+script "SK_Loop" OPEN
+{
+	Delay(3);                                       // the navigation index answers from the first tics on
+	while (true)
+	{
+		int t = Timer();
+		int state = GetGamemodeState();
+		if (state == GAMESTATE_INPROGRESS && !skRound) { skRound = 1; skRoundT0 = t; sk_search_reset(); sk_know_reset(); sk_high_reset(); sk_off_reset(); }
+		if (state != GAMESTATE_INPROGRESS)
+		{
+			if (skRound) if (skLog) sk_off_log(t);                     // the round's sums as it ends
+			skRound = 0;
+		}
+		if (skLog && skRound && (t % 350) == 0) sk_off_log(t);        // and every 10 s, for rounds a test ends early
+		if ((t % 35) == 0 || skRound && t == skRoundT0) sk_lists(t);
+		if (skRound) sk_sounds(t);
+		if ((t % 35) == 0)
+		{
+			skLog = GetCVar("hns_bot_log");
+			sk_roster();
+			// the test rigs' heartbeat (poc/bots/scenarios.py Meter reads it)
+			if (skLog) Log(s:"BPTIC ", d:t, s:" thinks ", d:skThinks, s:" players ", d:PlayerCount(), s:" state ", d:state,
+				s:" things ", d:ThingCount(T_NONE, 0), s:" sys ", d:SystemTime());
+			skThinks = 0;
+		}
+		if (skLog && skRound && skM >= 0 && (t % 175) == 0) sk_cover_log(t);
+		if (skLog && skRound && skM >= 0 && t == skRoundT0 + 70) sk_zone_log(t);
+		sk_cam_tick();
+		Delay(1);
+	}
+}

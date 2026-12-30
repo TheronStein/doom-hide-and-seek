@@ -1,0 +1,358 @@
+// bots/seek-grapple.acs
+// System: chaoscore-hns
+// Seeker bots, the Hunter's grapple: in a chase, a Hunter bot that sees the hider above it where its legs do not take it fires the grappling hook at him, rides the pull, lets go over his floor and lands on it (included by bots/SEEKER.acs).
+//
+// The grapple lets a Hunter approach a ledge outside the walk graph.
+//
+// The hook is the player's own (src/acs/classes/Hunter.acs, the GrappleHook of src/classes/Hunter/Weapons.dec). The bot
+// works the Grapple key's script (HNS_Grapple, src/acs/ABILITIES.acs: 1 the key goes down, 0 it comes up) with its body
+// as activator, so the hook flies, sticks, pulls and is freed as a player's is. What the bot adds is where it looks:
+// - It fires only at a hider it sees now: the line to him is clear, so the hook reaches him or what is beside and
+//   behind him. A bot's body has the engine's autoaim (dmflags2 0, userinfo autoaim 5000: p_mobj.cpp:7466-7485,
+//   d_player.h:366-381), which turns a shot that passes near him onto him, as it does every shot of a bot.
+// - The hook is judged where it sticks (its TID, GRAPPLE_TID_INDEX + the player's number): in the edge of his floor,
+//   or higher up in him or in a wall near him, it rides the pull; anywhere else it lets the key go at once.
+// - The pull ends GRAPPLE_STANDOFF short of the hook, back along the way the Hunter looks (Hunter.acs, PM_GrappleMove):
+//   looking down he hangs that much higher, over a hook that bit the lip of a ledge. Near the hook the bot looks down.
+// - It lets go once the floor under it is the hider's and the hook is near, or when it has hung still without that,
+//   and is judged when its feet are on a floor again, as the other classes' ways up are (seek-ability.acs sk_vm_end:
+//   the same SKVM / SKVMEND log lines, kind 4, and the same rule for a place it failed at).
+// No line is traced and no actor is spawned: the hook itself is the test. The way down after is sk_vm_down's.
+
+#define SK_PASSIVE_GRAPPLE 0x040  // PassiveTable.acs PASSIVE_GRAPPLE (the library is not imported)
+#define SK_GR_KIND 4              // AB_VK of this way up (1 to 3: seek-ability.acs)
+#define SK_GR_HOOK_TID 3900       // a player's hook has TID 3900 + his number (DEFINITIONS.acs GRAPPLE_TID_INDEX)
+#define SK_GR_RANGE 1100          // the hook is fired at a hider within this (flat): 39 tics of flight at 1000 units a second
+#define SK_GR_EVERY 4             // tics between two asks whether he is above it where its legs do not take it
+#define SK_GR_AGAIN 35            // after a try, thrown or not, the next one this much later at the soonest (its legs carry it on meanwhile)
+#define SK_GR_SEEN 15             // it fires only when it saw him no longer ago than this
+#define SK_GR_HEAD 8.0            // it aims this far under the top of his head: from below a ledge his head is what it sees of him ...
+#define SK_GR_OVER 44.0           // ... and a second try at one place this much higher, over his head
+#define SK_GR_AIM 0.0015          // it fires once its view is this near that point (half a degree: 10 units at 1100) ...
+#define SK_GR_AIM_NEAR 8.0        // ... or this many units off it, where that is more (1.4 degrees at 335) ...
+#define SK_GR_AIM_MIN 4           // ... after this many tics of aiming at least ...
+#define SK_GR_AIM_TICS 50         // ... and gives up after this many ...
+#define SK_GR_WAIT 350            // ... or after this many when a seeker was in the hook's way
+#define SK_GR_PSTEP 0.004         // its view goes up or down this much a tic (1.4 degrees) on top of sk_view's ease
+#define SK_GR_SLIDE 2.0           // aiming, it stops: sliding faster than this (a tic) it presses the keys against it
+#define SK_GR_AUTOAIM 1056.0      // the engine's aim finds a body this far along a shot's line (16 * 64, p_mobj.cpp:7472, and a body's width) ...
+#define SK_GR_AIMRANGE 1008.0     // ... (a hider further off than this is not found on it) ...
+#define SK_GR_CONE 0.0972         // ... whose top is not more than this under the view (35 degrees, p_map.cpp:4062-4069) ...
+#define SK_GR_SIDE_RAY 0.015625   // ... on the line itself, or 5.6 degrees to either side of it when that finds nobody (p_mobj.cpp:7448)
+#define SK_GR_BODY 32.0           // a seeker's body in the way: his radius, the hook's and a margin
+#define SK_GR_CROWD 192.0         // a seeker this near ahead, up to SK_GR_CROWD_ANG off the line, is in the way too: by the time the
+#define SK_GR_CROWD_ANG 0.125     // hook has left the hand he can have run into it (45 degrees; a hook stuck in one 40 units ahead, DEATHROW)
+#define SK_GR_CLEAR 4             // the way has to have been clear for this many tics
+#define SK_GR_KEY_TICS 12         // the most tics from the key to a hook that has its TID
+#define SK_GR_FLY 50              // the most tics the hook flies
+#define SK_GR_LOW 16.0            // a hook stuck more than this under his feet is let go at once (the look down lifts it over that much) ...
+#define SK_GR_LIP 8.0             // ... one from there to this much over his feet is in the edge of his floor, however far back he stands: it rides ...
+#define SK_GR_OFF 320             // ... and one higher up (a wall beside or behind him, himself) only within this of him (flat)
+#define SK_GR_CLOSE 96.0          // this near the hook (flat) it looks down ...
+#define SK_GR_DOWN 0.22           // ... this far (79 degrees)
+#define SK_GR_PITCH 0.24          // the most its view goes up or down in this move
+#define SK_GR_DROP 56.0           // over his floor and this near the hook, it lets go
+#define SK_GR_STALL 8             // no nearer the hook for this many tics: it hangs still; over his floor it lets go ...
+#define SK_GR_HANG 25             // ... and over any other floor after this many
+#define SK_GR_RIDE 140            // the most tics on the pull
+#define SK_GR_FALL 70             // the most tics coming down after
+#define GR_PH 0                   // skGr fields: 0 none, 1 aiming, 2 the hook flies, 3 on the pull, 4 let go, coming down
+#define GR_T 1                    // the last tic sk_gr_chase steered (SK_GrHold lets the key go when it stops)
+#define GR_PT 2                   // since when (the phase; none: when the last try ended)
+#define GR_VY 3                   // its view at the end of its last tic: the chase's aim turns the view first every tic,
+#define GR_VP 4                   // ... and this move turns it from where it left it
+#define GR_VV 5
+#define GR_UP 6                   // how far over his feet it aims: his height less SK_GR_HEAD, and SK_GR_OVER more on a second try
+#define GR_HK 7                   // 1 once its hook has been seen (aiming: 1 once a seeker in the way has been logged)
+#define GR_BEST 8                 // on the pull: the nearest it has been to the hook, and when it last came nearer
+#define GR_BT 9                   // (aiming: when a seeker was last in the hook's way)
+#define GR_FIELDS 10
+
+int skGr[GR_FIELDS][SK_MAXP];     // per seeker (one table: a library has 128 map variables)
+
+// The bot's finger on the Grapple key (the activator is the bot): down while the move wants the hook out (flying or
+// pulling), up the tic it does not, and up as well when sk_gr_chase stops being asked in mid-move (the chase ended or
+// changed: the hider died, the bot went to cut him off), so a hook never keeps a bot hanging. The key goes up first: a
+// life that ended with it down (the engine stops a spectator's scripts, this one too) left Hunter.acs's grappleHeld
+// set, and the press would be refused.
+script "SK_GrHold" (int p)
+{
+	ACS_NamedExecuteAlways("HNS_Grapple", 0, 0);
+	Delay(1);
+	ACS_NamedExecuteAlways("HNS_Grapple", 0, 1);
+	while (true)
+	{
+		Delay(1);
+		int ph = skGr[GR_PH][p];
+		if (ph != 2 && ph != 3) break;
+		if (Timer() - skGr[GR_T][p] > 1) break;
+	}
+	ACS_NamedExecuteAlways("HNS_Grapple", 0, 0);
+}
+
+// The move is over: the key goes up (SK_GrHold), and the log line and the rule for a place it failed at are the other
+// ways up's. An end before the key went down (he went out of sight, a seeker stayed in the way) is no try at the place.
+function void sk_gr_end (int p, int t, str why)
+{
+	int fired = skGr[GR_PH][p] > 1;
+	skGr[GR_PH][p] = 0; skGr[GR_PT][p] = t;
+	if (fired) { sk_vm_end(p, t, why); return; }
+	if (skLog) Log(s:"SKVMEND ", d:t, s:" p", d:p, s:" kind ", d:SK_GR_KIND, s:" ", s:why, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16,
+		s:" aimed ", d:skAb[AB_VZ][p], s:" after ", d:t - skAb[AB_VT0][p], s:" unfired");
+	skAb[AB_VUP][p] = 0;
+	skRePlan[p] = 0;
+}
+
+// A Hunter's way up reaches a hider at (x, y, z) above it (seek-ability.acs sk_vm_reaches, which has checked the rise,
+// the walk data and the failed tries): it has the grapple and he is within the hook's range. Such a Hunter is not sent
+// to cut him off at a door (sk_hunt_cut, a crowded call-out) nor to hold one below him (sk_below_hold) while its hook
+// can still be tried.
+function int sk_gr_reaches (int p, int x, int y, int z)
+{
+	if (VectorLength((x << 16) - GetActorX(0), (y << 16) - GetActorY(0)) > SK_GR_RANGE << 16) return 0;
+	return ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_GRAPPLE);
+}
+
+// The hider it sees at (zx, zy, zz) (map units) is above it where its legs do not take it: 1 when the hook should go
+// up. The rule is sk_vm_above's (no walk route to him: at once; a route: after SK_VM_WAIT tics of walking with him still
+// above), with the hook's range in place of the run to the face, and only in a tic the bot itself sees him.
+function int sk_gr_above (int p, int t, int zx, int zy, int zz)
+{
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16, z = GetActorZ(0) >> 16;
+	if (zz - z <= SK_VM_RISE || VectorLength((zx - x) << 16, (zy - y) << 16) > SK_GR_RANGE << 16) { skAb[AB_VUP][p] = 0; return 0; }
+	if (skAb[AB_VN][p] >= SK_VM_TRIES)
+		if (sk_abs(skAb[AB_VNX][p] - zx) + sk_abs(skAb[AB_VNY][p] - zy) < SK_VM_RETRY) return 0;
+	int s = sk_spot_at(zx, zy, zz), way = 0;
+	if (s >= 0)
+		if (sk_abs(sk_sx(s) - zx) + sk_abs(sk_sy(s) - zy) < 128)
+			if (sk_abs(sk_sz(s) - zz) < 32)
+			{
+				int from = sk_cell_here(p);
+				way = 1;
+				if (from >= 0) way = nv(10, from, skSpotCell[skS0 + s]);
+			}
+	if (!way) return 1;
+	if (!skAb[AB_VUP][p]) skAb[AB_VUP][p] = t;
+	return t - skAb[AB_VUP][p] >= SK_VM_WAIT;
+}
+
+// Is another seeker in the hook's way? The engine aims a bot's shot (P_SpawnPlayerMissile, p_mobj.cpp:7466-7485; a
+// bot's autoaim is the userinfo default, 35 degrees) at the first body on its line within 1024 units whose top is not
+// more than 35 degrees under the view (p_map.cpp:3897-3905), and when the line finds nobody, on the lines 5.6 degrees
+// to either side of it. A team mate is taken as anyone is (sv_smartaim 0; zadmflags has no ZADF_SHOOT_THROUGH_ALLIES,
+// p_map.cpp:3953) and the hook sticks in him: fired past the shoulder of a seeker who stood looking up at the same
+// hider, the hook went into him (DEATHROW, 2026-12-11). yaw, pitch: the view. far: the hider is further off than the
+// engine's aim looks, so the line itself finds nobody and the side lines count. 0: nobody; 1: one to the left of the
+// line, -1: one to the right. The seekers are sk_lists' (seek-sense.acs).
+function int sk_gr_blocked (int p, int yaw, int pitch, int far)
+{
+	int x = GetActorX(0), y = GetActorY(0), eye = GetActorZ(0) + GetActorProperty(0, APROP_Height) / 2 + 8.0;
+	for (int i = 0; i < skSeekerN; i++)
+	{
+		int q = skSeekers[i];
+		if (q == p) continue;
+		int tid = SK_BASE_TID + q;
+		int dx = GetActorX(tid) - x, dy = GetActorY(tid) - y;
+		if (sk_abs(dx) > SK_GR_AUTOAIM || sk_abs(dy) > SK_GR_AUTOAIM) continue;
+		int d = VectorLength(dx, dy);
+		if (d < 1.0) continue;
+		// the shot goes over him
+		if (sk_adiff(VectorAngle(d, GetActorZ(tid) + GetActorProperty(tid, APROP_Height) - eye), 0) < -pitch - SK_GR_CONE) continue;
+		int w = VectorAngle(d, SK_GR_BODY);                // half his width as seen from here
+		int a = sk_adiff(VectorAngle(dx, dy), yaw), side = 1;
+		if (a < 0) { a = -a; side = -1; }
+		if (a < w) return side;
+		if (d < SK_GR_CROWD)
+			if (a < SK_GR_CROWD_ANG) return side;
+		if (far)
+			if (sk_abs(a - SK_GR_SIDE_RAY) < w) return side;
+	}
+	return 0;
+}
+
+// A tic of the chase: 1 while the grapple steers (the tic's keys in skAb[AB_KEYS][p]: the chase's trigger and the
+// move's own). seen: it sees him now. keys: the chase's keys so far.
+function int sk_gr_chase (int p, int t, int seen, int keys)
+{
+	int ph = skGr[GR_PH][p];
+	// left in mid-move (the chase ended and began again, a new life): over, and SK_GrHold has let the key go
+	if (ph) if (skGr[GR_T][p] != t - 1) { ph = 0; skGr[GR_PH][p] = 0; }
+	if (!ph)
+	{
+		if (!seen) return 0;
+		if (PlayerClass(p) != SK_SEEKER_CLASS) return 0;         // the Hunter (the seekers' first class)
+		if ((t + p) % SK_GR_EVERY) return 0;
+		if (t - skGr[GR_PT][p] < SK_GR_AGAIN) return 0;
+		if (GetActorZ(0) - GetActorFloorZ(0) > 2.0) return 0;
+		int zx = skSaw[SK_SAW_X][p] >> 16, zy = skSaw[SK_SAW_Y][p] >> 16, zz = skSaw[SK_SAW_Z][p] >> 16;
+		if (!sk_gr_above(p, t, zx, zy, zz)) return 0;
+		if (!ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_GRAPPLE))
+		{
+			skAb[AB_VN][p] = SK_VM_TRIES; skAb[AB_VNX][p] = zx; skAb[AB_VNY][p] = zy;      // not asked again here
+			return 0;
+		}
+		// at his head; a place it failed at once: over his head this time, at what is behind him
+		skGr[GR_UP][p] = GetActorProperty(SK_BASE_TID + skFoe[p], APROP_Height) - SK_GR_HEAD;
+		if (skAb[AB_VN][p] > 0)
+			if (sk_abs(skAb[AB_VNX][p] - zx) + sk_abs(skAb[AB_VNY][p] - zy) < SK_VM_RETRY) skGr[GR_UP][p] += SK_GR_OVER;
+		ph = 1;
+		skGr[GR_PH][p] = 1; skGr[GR_PT][p] = t; skGr[GR_HK][p] = 0; skGr[GR_BT][p] = 0;
+		skGr[GR_VY][p] = skViewAng[p]; skGr[GR_VP][p] = skViewPitch[p]; skGr[GR_VV][p] = skTurnV[p];
+		skAb[AB_VK][p] = SK_GR_KIND; skAb[AB_VT0][p] = t;
+		skAb[AB_VX][p] = zx; skAb[AB_VY][p] = zy; skAb[AB_VZ][p] = zz; skAb[AB_VZ0][p] = GetActorFloorZ(0) >> 16;
+		sk_vm_from(p);
+		if (skLog) Log(s:"SKVM ", d:t, s:" p", d:p, s:" kind ", d:SK_GR_KIND, s:" from ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16,
+			s:" to ", d:zx, s:" ", d:zy, s:" ", d:zz, s:" rise ", d:zz - (GetActorZ(0) >> 16), s:" waited ", d:(t - skAb[AB_VUP][p]) * (skAb[AB_VUP][p] > 0),
+			s:" dist ", d:VectorLength(skSaw[SK_SAW_X][p] - GetActorX(0), skSaw[SK_SAW_Y][p] - GetActorY(0)) >> 16, s:" aim ", d:skGr[GR_UP][p] >> 16);
+	}
+	skGr[GR_T][p] = t;
+	sk_stop(p);
+	skAb[AB_KEYS][p] = keys & SK_K_FIRE;                   // the trigger stays the chase's
+	if (skSaw[SK_SAW_K][p] == t) { skAb[AB_VX][p] = skSaw[SK_SAW_X][p] >> 16; skAb[AB_VY][p] = skSaw[SK_SAW_Y][p] >> 16; skAb[AB_VZ][p] = skSaw[SK_SAW_Z][p] >> 16; }
+	int since = t - skGr[GR_PT][p], hook = SK_GR_HOOK_TID + p;
+	int x = GetActorX(0), y = GetActorY(0), z = GetActorZ(0), fl = GetActorFloorZ(0);
+	int hx = skAb[AB_VX][p] << 16, hy = skAb[AB_VY][p] << 16, hz = skAb[AB_VZ][p] << 16;
+	// where the view goes: at him, from where the engine lets a player's shot go (p_mobj.cpp:7500-7506: the middle of
+	// his body and 4 up)
+	int dx = hx - x, dy = hy - y;
+	int yaw = VectorAngle(dx, dy);
+	int pitch = -sk_adiff(VectorAngle(VectorLength(dx, dy), hz + skGr[GR_UP][p] - (z + GetActorProperty(0, APROP_Height) / 2 + 4.0)), 0);
+	str why = "";
+	if (ph == 1)                                       // aiming
+	{
+		// It stops first, as a person does to aim: a body let go at a run slides on for 100 units and more, and close
+		// under a ledge that took it out of his sight before its view was on him (TARNHILL, 2026-12-11). The keys
+		// against the way it moves, along its view and across it (to its right).
+		int vf = FixedMul(GetActorVelX(0), cos(skGr[GR_VY][p])) + FixedMul(GetActorVelY(0), sin(skGr[GR_VY][p]));
+		int vs = FixedMul(GetActorVelX(0), sin(skGr[GR_VY][p])) - FixedMul(GetActorVelY(0), cos(skGr[GR_VY][p]));
+		if (vf > SK_GR_SLIDE) skAb[AB_KEYS][p] |= 100 | SK_K_BACK;
+		else if (vf < -SK_GR_SLIDE) skAb[AB_KEYS][p] |= 100;
+		if (vs > SK_GR_SLIDE) skAb[AB_KEYS][p] |= (100 << 8) | SK_K_LEFT;
+		else if (vs < -SK_GR_SLIDE) skAb[AB_KEYS][p] |= 100 << 8;
+		int tol = VectorAngle(VectorLength(dx, dy), SK_GR_AIM_NEAR);
+		if (tol < SK_GR_AIM) tol = SK_GR_AIM;
+		if (t - skSaw[SK_SAW_T][p] > SK_GR_SEEN) why = "unseen";
+		else if (since > SK_GR_WAIT) why = "noaim";
+		else if (since > SK_GR_AIM_TICS && !skGr[GR_HK][p]) why = "noaim";
+		else if (since >= SK_GR_AIM_MIN)
+		{
+			// A seeker in the hook's way: the key stays up. It stays where it sees the hider (its legs would take it
+			// on to the foot of his ledge, where it does not: there it stood for the rest of a round, DEATHROW
+			// 2026-12-11) and steps to the side away from the seeker; a step that took the hider out of its sight
+			// it takes back (the gap it sees him through can be narrow: TARNHILL, the same day).
+			int side = sk_gr_blocked(p, yaw, pitch, VectorLength(dx, dy) > SK_GR_AIMRANGE);
+			if (side)
+			{
+				if (!seen) side = -side;
+				if (sk_ground_beside(p, side))
+				{
+					skAb[AB_KEYS][p] = (skAb[AB_KEYS][p] & ~0xFFFF) | (70 << 8);
+					if (side < 0) skAb[AB_KEYS][p] |= SK_K_LEFT;
+				}
+				if (!skGr[GR_HK][p])
+					if (skLog) Log(s:"SKGRWAIT ", d:t, s:" p", d:p, s:" a seeker in the hook's way, side ", d:side);
+				skGr[GR_HK][p] = 1; skGr[GR_BT][p] = t;
+			}
+			else if (sk_abs(sk_adiff(yaw, skGr[GR_VY][p])) < tol && t - skGr[GR_BT][p] >= SK_GR_CLEAR)
+			{
+				if (sk_abs(pitch - skGr[GR_VP][p]) < tol)
+				{
+					ACS_NamedExecuteAlways("SK_GrHold", 0, p);              // on him: the key goes down
+					skGr[GR_PH][p] = 2; skGr[GR_PT][p] = t; skGr[GR_HK][p] = 0;
+				}
+			}
+		}
+	}
+	else if (ph == 2)                                  // the key is down: the hook flies
+	{
+		if (IsTIDUsed(hook))
+		{
+			skGr[GR_HK][p] = 1;
+			if (!CheckFlag(hook, "MISSILE"))
+			{
+				// stuck: in the edge of his floor, or higher up in him or near him, it rides the pull. (A hook in the lip 280
+				// from a hider the seekers' shots had pushed back from the edge was let go as a miss, DEATHROW 2026-12-11.)
+				int away = VectorLength(GetActorX(hook) - hx, GetActorY(hook) - hy) >> 16;
+				int good = 0;
+				if (GetActorZ(hook) >= hz - SK_GR_LOW)
+				{
+					if (away <= SK_GR_OFF) good = 1;
+					else if (GetActorZ(hook) <= hz + SK_GR_LIP) good = 1;
+				}
+				if (skLog) Log(s:"SKGRHOOK ", d:t, s:" p", d:p, s:" stuck at ", d:GetActorX(hook) >> 16, s:" ", d:GetActorY(hook) >> 16, s:" ", d:GetActorZ(hook) >> 16,
+					s:" off ", d:away, s:" good ", d:good, s:" after ", d:since);
+				if (good) { skGr[GR_PH][p] = 3; skGr[GR_PT][p] = t; skGr[GR_BEST][p] = 0x7FFFFFFF; skGr[GR_BT][p] = t; }
+				else why = "miss";
+			}
+		}
+		else if (skGr[GR_HK][p]) why = "gone";         // into the sky: the engine removes it (Hunter.acs grappleHook)
+		else if (since > SK_GR_KEY_TICS) why = "nohook";
+		if (since > SK_GR_FLY) why = "far";
+	}
+	else if (ph == 3)                                  // on the pull
+	{
+		int go = 0;
+		if (!IsTIDUsed(hook)) go = 1;                  // freed (the hider it was in died or left)
+		else
+		{
+			// the point of the Hunter that is pulled is 24 over his feet (GRAPPLE_ORIGIN_Z); the hook is 8 high
+			int kx = GetActorX(hook) - x, ky = GetActorY(hook) - y, kz = GetActorZ(hook) + 4.0 - (z + 24.0);
+			int flat = VectorLength(kx, ky), d3 = VectorLength(flat, kz);
+			yaw = VectorAngle(kx, ky);
+			pitch = -sk_adiff(VectorAngle(flat, kz), 0);
+			if (flat < SK_GR_CLOSE) pitch = SK_GR_DOWN;
+			if (d3 < skGr[GR_BEST][p] - 1.0) { skGr[GR_BEST][p] = d3; skGr[GR_BT][p] = t; }
+			int still = t - skGr[GR_BT][p];
+			if (fl >= hz - 24.0)                       // his floor is under it
+			{
+				if (d3 < SK_GR_DROP) go = 1;
+				if (still >= SK_GR_STALL) go = 1;
+			}
+			if (still >= SK_GR_HANG || since > SK_GR_RIDE) go = 1;
+			if (go)
+				if (skLog) Log(s:"SKGRLET ", d:t, s:" p", d:p, s:" at ", d:x >> 16, s:" ", d:y >> 16, s:" ", d:z >> 16, s:" floor ", d:fl >> 16,
+					s:" hook ", d:d3 >> 16, s:" still ", d:still, s:" after ", d:since);
+		}
+		if (go) { skGr[GR_PH][p] = 4; skGr[GR_PT][p] = t; }
+	}
+	else                                               // let go: forward onto his floor, and judged on a floor
+	{
+		pitch = 0;
+		if (sk_abs(dx) + sk_abs(dy) > 48.0)
+			if (sk_abs(sk_adiff(yaw, skGr[GR_VY][p])) < 0.06) skAb[AB_KEYS][p] |= 100;
+		if (since > 2)
+		{
+			// Its feet are on a floor, or on a body that stands on one: let go over the hider from a hook in the wall
+			// behind him, it came down on his head and stood there until the time ran out (DEATHROW, 2026-12-11).
+			int stand = fl;
+			if (z - fl >= 1.0)
+			{
+				stand = 0x7FFFFFFF;
+				if (since > SK_GR_STALL)
+					if (GetActorVelZ(0) == 0)
+						if (!IsTIDUsed(hook)) stand = z;
+			}
+			if (stand != 0x7FFFFFFF)
+			{
+				if ((stand >> 16) >= skAb[AB_VZ][p] - 24) why = "reached";
+				else if ((stand >> 16) <= skAb[AB_VZ0][p] + 24) why = "fell";
+				else why = "lower";
+			}
+		}
+		if (since > SK_GR_FALL) if (!StrLen(why)) why = "time";
+	}
+	// the view is this move's own: on from where it left it a tic ago, not from where the chase's aim has just put it
+	skViewAng[p] = skGr[GR_VY][p]; skViewPitch[p] = skGr[GR_VP][p]; skTurnV[p] = skGr[GR_VV][p];
+	sk_view(p, yaw, pitch, SK_TURN_FIGHT, SK_GR_PITCH);
+	// sk_view eases the pitch by a fifth of what is left a tic: 19 tics from 36 degrees off to within half a degree.
+	// A steady step on top, as a hand moves a mouse: 9 tics.
+	if (pitch > SK_GR_PITCH) pitch = SK_GR_PITCH;
+	if (pitch < -SK_GR_PITCH) pitch = -SK_GR_PITCH;
+	int left = pitch - skViewPitch[p];
+	if (left > SK_GR_PSTEP) left = SK_GR_PSTEP;
+	if (left < -SK_GR_PSTEP) left = -SK_GR_PSTEP;
+	skViewPitch[p] += left;
+	skGr[GR_VY][p] = skViewAng[p]; skGr[GR_VP][p] = skViewPitch[p]; skGr[GR_VV][p] = skTurnV[p];
+	if (StrLen(why)) sk_gr_end(p, t, why);
+	return 1;
+}

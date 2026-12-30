@@ -1,0 +1,549 @@
+// bots/seek-search.acs
+// System: chaoscore-hns
+// Seeker bots (work in progress), the search: which area a seeker takes on, which place it walks to or only looks into, what its view turns to on the way, which places count as looked at, and the look round a place where a hider was lost or a sound came from (included by bots/SEEKER.acs).
+//
+// A place counts as looked at when a seeker had it in its view cone, in range, with a clear line of sight to its
+// middle (the engine's own sight check, on a MapSpot stood there), or when it walked into it. Nothing else marks
+// a place: a room behind a wall stays unsearched however near the seeker passes.
+
+#define SK_STALE (35 * 50)        // a place looked at longer ago than this (tics) is worth another look
+#define SK_VISIT_STALE (35 * 90)  // after this long without a seeker entering it, a glance no longer clears it
+#define SK_NEVER -100000          // skSeen of a place nobody has looked at this round
+#define SK_GLANCE 650             // a place is looked at from this far (map units), when it is in view
+#define SK_GLANCE_NOOK 300        // a dead end only from this near: its corner cannot be judged from across a room
+#define SK_GLANCE_DZ 200          // and not from more than this much higher or lower
+#define SK_VIEW_CONE 0.14         // half the view cone in turns (50 degrees each side)
+#define SK_LOOK_RANGE 900         // the view turns toward unsearched places within this
+#define SK_THOR_NOOK 80           // chance in 100 that a dead end is walked into, not only looked into
+#define SK_THOR_ROOM 30           // the same for any other place
+#define SK_CLAIM_TICS 105         // an area stays a seeker's for this long after it last said so
+#define SK_SPREAD 1200            // seekers keep their areas this far apart when they can (map units)
+#define SK_AROUND_REACH 700       // looking round a place: the places within this of it (map units)
+#define SK_AROUND_WALK (35 * 20)  // ... and no longer than this on the way to it
+
+int skSeen[SK_MAXPL];             // place -> Timer() it was last looked at
+int skVisited[SK_MAXPL];          // place -> Timer() a seeker last stood in it (0: nobody this round)
+int skCellScanT[SK_MAXP];         // finish tic of a full look round an upper Death Row cell
+int skCellScanYaw[SK_MAXP];       // the view angle at its start
+int skCellScanDone[SK_MAXP];      // a chase does not restart the same cell sweep immediately
+int skSeenN;                      // places looked at this round
+int skClaim[SK_MAXAR];            // area -> the seeker that has taken it on, + 1
+int skClaimT[SK_MAXAR];
+int skAreaOpenNow[SK_MAXAR];      // 1: open when a seeker last chose (for the coverage log)
+int skTgt[SK_MAXP];               // the place a seeker is on its way to, -1 none
+int skThor[SK_MAXP];              // 1: it walks into that place; 0: a look from the way there is enough
+int skPatrol[SK_MAXP];            // 1: nothing is stale, it walks the least recently seen places
+int skNearI[SK_MAXP];
+int skLookKind[SK_MAXP];          // 0 the way it walks, 1 at a place, 2 a glance aside
+int skLastArea[SK_MAXP];
+// A seeker wider than radius 16 (the Berserker) the shared route tables send through a way he does not fit (nw_go:
+// NVNARROW) gives up the AREA for SK_STALE, not each place in turn, and leaves its places to the others: refused place
+// by place, and each refused place marked seen for every seeker, one stood 46 s at (1634, 6463) on TARNHILL and 159
+// places went unsearched (8 seekers, 2026-12-10). So does a seeker standing off the data with no cell in reach.
+#define SK_BAD_N 8
+#define SK_OFF_RETRY 35           // off the data: tics before it asks for a place again, doubled per recent refusal up to 4 times this
+#define SK_OFF_WINDOW (35 * 8)    // ... counting the areas it gave up in this many tics
+int skBad[SK_MAXP * SK_BAD_N];    // per seeker, SK_BAD_N slots: (tic << 12) | (area + 1), 0 empty
+#define SK_AR_X 0
+#define SK_AR_Y 1
+#define SK_AR_Z 2
+#define SK_AR_SECS 3
+#define SK_AR_END 4
+#define SK_AR_T0 5
+int skAr[6][SK_MAXP];             // per seeker, the look round a place: the place (map units), for how many seconds, until when (0 on the way there), since when
+int skPlTgt[SK_MAXPL];            // place -> the seeker on its way to it, + 1 (believed only while that seeker says the same)
+
+function void sk_search_reset (void)
+{
+	int i;
+	for (i = 0; i < SK_MAXPL; i++) skSeen[i] = SK_NEVER;
+	for (i = 0; i < SK_MAXPL; i++) skVisited[i] = 0;
+	for (i = 0; i < SK_MAXP; i++) { skCellScanT[i] = 0; skCellScanDone[i] = 0; }
+	for (i = 0; i < SK_MAXAR; i++) { skClaim[i] = 0; skAreaOpenNow[i] = 0; }
+	for (i = 0; i < SK_MAXP * SK_BAD_N; i++) skBad[i] = 0;
+	skSeenN = 0;
+}
+
+function void sk_seen (int pl, int t)
+{
+	if (skSeen[pl] == SK_NEVER) skSeenN++;
+	skSeen[pl] = t;
+}
+
+function int sk_visit_age (int pl, int t)
+{
+	int last = skVisited[pl];
+	if (!last) last = skRoundT0;
+	return sk_min(t - last, 35 * 300);
+}
+
+function int sk_in_cell_room (void)
+{
+	if (skM < 0) return 0;
+	if (StrICmp(skLump[skM], "DEATHROW")) return 0;
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16, z = GetActorZ(0) >> 16;
+	return (x < 230 || x > 1250) && y >= 540 && y <= 900 && z >= 340 && z <= 425;
+}
+
+function void sk_cell_scan (int p, int t)
+{
+	// Follow a slowly moving aim so the eased view makes a complete turn without snapping.
+	int step = (70 - (skCellScanT[p] - t));
+	sk_view(p, skCellScanYaw[p] + step * 0.019, -0.015, SK_TURN_LOOK, SK_PITCH_MAX);
+}
+
+function int sk_due (int pl, int t)
+{
+	return t - skSeen[pl] > SK_STALE || sk_visit_age(pl, t) > SK_VISIT_STALE;
+}
+
+// Is another seeker on its way to this place?
+function int sk_taken (int p, int pl, int t)
+{
+	int q = skPlTgt[pl] - 1;
+	if (q < 0 || q == p) return 0;
+	return skTgt[q] == pl && skLastT[q] >= t - 1;
+}
+
+// A seeker that is let out has stood where it was held for the whole hide time: nothing there is worth a search
+// yet. Only the places of the area it stood in: its compartment was most of DEATHROW (gates 0 and 1 leave areas 0-5
+// in one), so nothing there was due for SK_STALE / 4 and every seeker stood 12 s in the seekers' room after it was
+// let out. The first walk took 450–545 tics after SKOUT.
+function void sk_seen_hold (int p, int t)
+{
+	if (skPl[p] < 0) return;
+	int a = sk_parea(skPl[p]);
+	int comp = sk_acomp(a);
+	if (!sk_comp_gates(comp, 0) && sk_azone(a) != SK_ZONE_PEN) return;
+	for (int pl = sk_apl0(a); pl < sk_apl0(a + 1); pl++) sk_seen(pl, t);
+}
+
+// Does the bot (the activator) see the middle of a place: within range, within `cone` of its view (0.5 = any
+// direction) and with a clear line of sight?
+function int sk_sees_place (int p, int pl, int range, int cone)
+{
+	int s = sk_prep(pl);
+	int dx = sk_sx(s) - (GetActorX(0) >> 16), dy = sk_sy(s) - (GetActorY(0) >> 16);
+	if (sk_abs(dx) > range || sk_abs(dy) > range || dx * dx + dy * dy > range * range) return 0;
+	if (sk_abs(sk_sz(s) - (GetActorZ(0) >> 16)) > SK_GLANCE_DZ) return 0;
+	if (cone < 0.5 && (dx || dy) && sk_abs(sk_adiff(VectorAngle(dx << 16, dy << 16), skViewAng[p])) > cone) return 0;
+	if (!ThingCount(T_NONE, SK_PROBE_TID)) SpawnForced("MapSpot", 0, 0, 0, SK_PROBE_TID, 0);
+	SetActorPosition(SK_PROBE_TID, sk_sx(s) << 16, sk_sy(s) << 16, (sk_sz(s) + 40) << 16, 0);
+	return CheckSight(0, SK_PROBE_TID, 0);
+}
+
+// Two places a tic, in turn: the bot's own and those near it. What it sees of them is looked at.
+function void sk_mark (int p, int t)
+{
+	int pl = skPl[p];
+	if (pl < 0) return;
+	int n0 = skNear0[skN0 + pl], cnt = skNear0[skN0 + pl + 1] - n0 + 1;
+	for (int k = 0; k < 2; k++)
+	{
+		int i = skNearI[p] % cnt;
+		skNearI[p]++;
+		int q = pl;
+		if (i > 0) q = skNear[skNB + n0 + i - 1];
+		if (t - skSeen[q] < 70) continue;
+		int range = SK_GLANCE;
+		if (sk_pleaf(q)) range = SK_GLANCE_NOOK;
+		if (sk_sees_place(p, q, range, SK_VIEW_CONE)) sk_seen(q, t);
+	}
+}
+
+// What the view does next: mostly it turns to a place nearby that nobody has looked at lately and that can be
+// seen from here (a doorway into a room, the far end of a hall); sometimes a glance aside or back; else ahead.
+function void sk_look_pick (int p, int t)
+{
+	int pl = skPl[p];
+	skLookPitch[p] = 0;
+	if (pl >= 0 && Random(0, 99) < 75)
+	{
+		int n0 = skNear0[skN0 + pl], cnt = skNear0[skN0 + pl + 1] - n0;
+		int start = Random(0, 9);
+		for (int k = 0; k < 3 && cnt > 0; k++)
+		{
+			int q = skNear[skNB + n0 + (start + k) % cnt];
+			if (t - skSeen[q] < SK_STALE / 3) continue;
+			int s = sk_prep(q);
+			int dx = sk_sx(s) - (GetActorX(0) >> 16), dy = sk_sy(s) - (GetActorY(0) >> 16);
+			if (!dx && !dy) continue;
+			int a = VectorAngle(dx << 16, dy << 16);
+			if (sk_abs(sk_adiff(a, skMoveAng[p])) > 0.36) continue;          // not right over the shoulder
+			if (sk_abs(sk_adiff(a, skViewAng[p])) < 0.04) continue;          // looking there already
+			if (!sk_sees_place(p, q, SK_LOOK_RANGE, 0.5)) continue;
+			skLookYaw[p] = a;
+			skLookPitch[p] = -sk_adiff(VectorAngle(VectorLength(dx << 16, dy << 16), (sk_sz(s) - (GetActorZ(0) >> 16)) << 16), 0);
+			skLookUntil[p] = t + Random(12, 28);
+			skLookKind[p] = 1;
+			return;
+		}
+	}
+	int dice = Random(0, 99);
+	if (dice < 20)
+	{
+		int swing = Random(0.07, 0.27);
+		if (dice < 3) swing = Random(0.4, 0.5);                              // now and then right behind
+		if (Random(0, 1)) swing = -swing;
+		skLookYaw[p] = (skMoveAng[p] + swing) & 0xFFFF;
+		skLookUntil[p] = t + Random(8, 20);
+		skLookKind[p] = 2;
+		return;
+	}
+	skLookKind[p] = 0;
+	skLookUntil[p] = t + Random(18, 55);
+}
+
+// Has seeker p given area a up as out of his way lately (skBad)?
+function int sk_bad (int p, int a, int t)
+{
+	for (int i = p * SK_BAD_N; i < (p + 1) * SK_BAD_N; i++)
+		if (skBad[i]) if ((skBad[i] & 0xFFF) == a + 1) if (t - (skBad[i] >> 12) <= SK_STALE) return 1;
+	return 0;
+}
+
+function void sk_bad_add (int p, int a, int t)
+{
+	int k = p * SK_BAD_N, old = 0x7FFFFFFF;
+	for (int i = p * SK_BAD_N; i < (p + 1) * SK_BAD_N; i++)
+		if ((skBad[i] >> 12) < old) { old = skBad[i] >> 12; k = i; }
+	skBad[k] = (t << 12) | (a + 1);
+}
+
+// The places of an area nobody has looked at lately and no other seeker is on its way to.
+function int sk_area_stale (int p, int a, int t)
+{
+	int n = 0;
+	// a place nobody has looked at yet counts twice: a stale one is worth another look, a new one more. Counted alike, two
+	// seekers spent the last 70 s of a round on looks again while 226 places were never seen (TARNHILL acc11-s2)
+	for (int pl = sk_apl0(a); pl < sk_apl0(a + 1); pl++) if (sk_due(pl, t) && !sk_taken(p, pl, t))
+	{
+		n++;
+		if (skSeen[pl] == SK_NEVER) n++;
+	}
+	return n;
+}
+
+function int sk_area_visit_age (int a, int t)
+{
+	int oldest = 0;
+	for (int pl = sk_apl0(a); pl < sk_apl0(a + 1); pl++)
+		if (sk_due(pl, t)) oldest = sk_max(oldest, sk_visit_age(pl, t));
+	return oldest;
+}
+
+// On a zone map the seekers split the open zones between them first, as people do ("you take the prison, I take
+// the power station"): a seeker goes for the zone whose share of the places still to search is largest against the
+// seekers already searching there. Without it every seeker took the nearest area, and the zone farthest from the
+// pen was never searched in a 5-minute round (TARNHILL, 4 seekers, 2026-12-09: Prison 0 seekers in 3 rounds).
+// The zone it searches already counts SK_ZONE_STAY percent of a seeker more, so it does not swap zones for a place.
+#define SK_ZMAX 16                // zones of a map the split tells apart (the table's 1..15; 0 is outside every zone)
+#define SK_ZONE_STAY 50
+
+function int sk_pick_zone (int p, int t)
+{
+	int zw[SK_ZMAX], zs[SK_ZMAX];
+	int a, z, total = 0, others = 0;
+	for (z = 0; z < SK_ZMAX; z++) { zw[z] = 0; zs[z] = 0; }
+	for (a = 0; a < skAN; a++)
+	{
+		z = sk_azone(a);
+		if (z >= SK_ZMAX) continue;
+		if (skClaim[a] && skClaim[a] != p + 1 && t - skClaimT[a] <= SK_CLAIM_TICS) { zs[z]++; others++; }
+		if (!skAreaOpenNow[a]) continue;
+		if (sk_bad(p, a, t)) continue;
+		int n = sk_area_stale(p, a, t);
+		zw[z] += n; total += n;
+	}
+	if (!total) return -1;
+	int mine = -1;
+	if (skLastArea[p] >= 0) mine = sk_azone(skLastArea[p]);
+	int best = -1, bd = -0x7FFFFFFF;
+	for (z = 0; z < SK_ZMAX; z++)
+	{
+		if (!zw[z]) continue;
+		// (want - have) x total, where want = the zone's share of the work x the seekers there will be
+		int need = (others + 1) * zw[z] - zs[z] * total;
+		if (z == mine) need += total * SK_ZONE_STAY / 100;
+		if (need > bd) { bd = need; best = z; }
+	}
+	return best;
+}
+
+// The next area: open this round, in the zone the split gives the seeker, with places nobody has looked at lately,
+// near, not another seeker's, and away from the areas the others have taken. When everything is fresh, the area that
+// was looked at longest ago (another seeker's only when nothing else is left).
+function int sk_pick_area (int p, int t)
+{
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16;
+	int best = -1, bs = 0x7FFFFFFF, old = -1, oa = -1, a, b;
+	sk_comps(sk_acomp(sk_parea(skPl[p])));
+	for (a = 0; a < skAN; a++) skAreaOpenNow[a] = sk_area_open(a);
+	int zone = -1;
+	if (skZG) zone = sk_pick_zone(p, t);
+	for (a = 0; a < skAN; a++)
+	{
+		if (!skAreaOpenNow[a]) continue;
+		if (sk_bad(p, a, t)) continue;
+		int d = sk_abs(sk_ax(a) - x) + sk_abs(sk_ay(a) - y);
+		int age = t - skSeen[sk_apl0(a)] - d / 2;
+		if (skClaim[a] && skClaim[a] != p + 1 && t - skClaimT[a] <= SK_CLAIM_TICS) age -= 1500;       // another seeker's
+		if (age > old) { old = age; oa = a; }
+		if (zone >= 0 && sk_azone(a) != zone) continue;
+		int stale = sk_area_stale(p, a, t);
+		if (!stale) continue;
+		int score = d - stale * 40 - sk_area_visit_age(a, t) / 5 + Random(0, 400);
+		if (a == skLastArea[p]) score += 500;
+		for (b = 0; b < skAN; b++)
+		{
+			if (!skClaim[b] || skClaim[b] == p + 1 || t - skClaimT[b] > SK_CLAIM_TICS) continue;
+			if (b == a) score += 3000;
+			else if (sk_abs(sk_ax(a) - sk_ax(b)) + sk_abs(sk_ay(a) - sk_ay(b)) < SK_SPREAD) score += 600;
+		}
+		if (score < bs) { bs = score; best = a; }
+	}
+	skPatrol[p] = best < 0;
+	if (best < 0) best = oa;
+	return best;
+}
+
+// The next place of the bot's area: stale, near, dead ends first. Not one another seeker is on its way to.
+function int sk_pick_place (int p, int t)
+{
+	int a = skMyArea[p];
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16, z = GetActorZ(0) >> 16;
+	int best = -1, bc = 0x7FFFFFFF;
+	for (int pl = sk_apl0(a); pl < sk_apl0(a + 1); pl++)
+	{
+		int age = t - skSeen[pl];
+		if (!sk_due(pl, t) && !skPatrol[p]) continue;
+		if (skPatrol[p] && age < SK_STALE / 4 && !sk_due(pl, t)) continue;
+		if (sk_taken(p, pl, t)) continue;
+		int s = sk_prep(pl);
+		if (age > 4000) age = 4000;
+		int cost = sk_abs(sk_sx(s) - x) + sk_abs(sk_sy(s) - y) + 3 * sk_abs(sk_sz(s) - z) - age / 20
+			- sk_visit_age(pl, t) / 5 + Random(0, 150);
+		if (sk_pleaf(pl)) cost -= 200;
+		if (skSeen[pl] == SK_NEVER) cost -= 300;           // (never looked at: before the looks again, as sk_area_stale)
+		if (cost < bc) { bc = cost; best = pl; }
+	}
+	// On patrol (nothing due anywhere) and every place of the area looked at lately: the one looked at longest ago all
+	// the same. Refused, the seeker stood 20-50 tics and asked again, as long as nothing came due.
+	if (best < 0) if (skPatrol[p])
+	{
+		int old = -1;
+		for (int q = sk_apl0(a); q < sk_apl0(a + 1); q++)
+		{
+			if (sk_taken(p, q, t)) continue;
+			if (t - skSeen[q] > old) { old = t - skSeen[q]; best = q; }
+		}
+	}
+	return best;
+}
+
+function void sk_next (int p, int t)
+{
+	for (int tries = 0; tries < 3; tries++)
+	{
+		int pl = -1;
+		if (skMyArea[p] >= 0) pl = sk_pick_place(p, t);
+		if (pl < 0)
+		{
+			if (skMyArea[p] >= 0) { skClaim[skMyArea[p]] = 0; skLastArea[p] = skMyArea[p]; }
+			skMyArea[p] = sk_pick_area(p, t);
+			if (skMyArea[p] < 0) break;
+			skClaim[skMyArea[p]] = p + 1; skClaimT[skMyArea[p]] = t;
+			if (skLog) Log(s:"SKAREA ", d:t, s:" p", d:p, s:" area ", d:skMyArea[p], s:" at ", d:sk_ax(skMyArea[p]), s:" ", d:sk_ay(skMyArea[p]),
+				s:" patrol ", d:skPatrol[p], s:" zone ", d:sk_azone(skMyArea[p]));
+			pl = sk_pick_place(p, t);
+			if (pl < 0) { skMyArea[p] = -1; break; }
+		}
+		if (!sk_go(p, sk_prep(pl)))
+		{
+			// Standing off the data with no cell in reach (fallen into a pit the data leaves out), a refused walk says
+			// nothing about the place: marked seen it was lost to every seeker (one Hunter in a pit refused 171 places
+			// in a row, TARNHILL, 2 seekers, 2026-12-10)
+			int why = 0;
+			if (GetActorProperty(0, APROP_Radius) > 16.0) why = 1;
+			else if (ACS_NamedExecuteWithResult("NV_Call", 11, GetActorX(0) >> 16, GetActorY(0) >> 16, GetActorZ(0) >> 16) < 0) why = 2;
+			if (why)
+			{
+				// (skBad above) the area is his to give up, the places stay the others'
+				sk_bad_add(p, skMyArea[p], t);
+				if (skLog)
+				{
+					if (why == 1) Log(s:"SKNOWIDE ", d:t, s:" p", d:p, s:" area ", d:skMyArea[p], s:" place ", d:pl);
+					else Log(s:"SKNOWOFF ", d:t, s:" p", d:p, s:" area ", d:skMyArea[p], s:" place ", d:pl);
+				}
+				skClaim[skMyArea[p]] = 0; skLastArea[p] = skMyArea[p]; skMyArea[p] = -1;
+				if (why == 2)
+				{
+					// Off the data every place is refused alike: it asks again after 1, 2, then 4 seconds (the areas it
+					// gave up in the last SK_OFF_WINDOW tics, skBad, say how often it has asked), not 3 times a second
+					// (378 SKNOWOFF lines from one Hunter in a pit in 129 s, TARNHILL, 2026-12-10)
+					int n = 0;
+					for (int i = p * SK_BAD_N; i < (p + 1) * SK_BAD_N; i++)
+						if (skBad[i]) if (t - (skBad[i] >> 12) <= SK_OFF_WINDOW) n++;
+					skPause[p] = t + (SK_OFF_RETRY << sk_min(n - 1, 2));
+					sk_stop(p);
+					return;
+				}
+				continue;
+			}
+			sk_seen(pl, t);                        // no way there from here: leave it be for a while
+			if (skLog) Log(s:"SKNOWAY ", d:t, s:" p", d:p, s:" place ", d:pl, s:" at ", d:sk_sx(sk_prep(pl)), s:" ", d:sk_sy(sk_prep(pl)), s:" ", d:sk_sz(sk_prep(pl)));
+			continue;
+		}
+		skTgt[p] = pl;
+		skPlTgt[pl] = p + 1;
+		int chance = SK_THOR_ROOM;
+		if (sk_pleaf(pl)) chance = SK_THOR_NOOK;
+		skThor[p] = Random(0, 99) < chance || skPatrol[p];
+		if (sk_visit_age(pl, t) > SK_VISIT_STALE) skThor[p] = 1;
+		return;
+	}
+	sk_stop(p);
+	skPause[p] = t + Random(20, 50);              // nothing to do: stand, look about, ask again
+}
+
+// One tic of searching: the view, what it sees, the end of a walk, the next place.
+function void sk_search (int p, int t)
+{
+	if (skCellScanT[p] > t)
+	{
+		sk_cell_scan(p, t);
+		sk_mark(p, t);
+		return;
+	}
+	if (t >= skLookUntil[p]) sk_look_pick(p, t);
+	int yaw = skLookYaw[p];
+	if (skLookKind[p] == 0 && skWalk[p]) yaw = skMoveAng[p];
+	sk_view(p, yaw, skLookPitch[p], SK_TURN_LOOK, SK_PITCH_MAX);
+	sk_mark(p, t);
+	if (skMyArea[p] >= 0 && ((t + p) % 35) == 0) { skClaim[skMyArea[p]] = p + 1; skClaimT[skMyArea[p]] = t; }
+	if (skWalkEnd[p])
+	{
+		if (skTgt[p] >= 0)
+		{
+			sk_seen(skTgt[p], t);
+			if (skWalkEnd[p] == 2)
+			{
+				// arrived: a short stop and a look round before the next one
+				skPause[p] = t + Random(6, 40);
+				skLookUntil[p] = 0;
+				if (sk_in_cell_room())
+				{
+					skCellScanT[p] = t + 70;
+					skCellScanYaw[p] = skViewAng[p];
+					skPause[p] = skCellScanT[p];
+				}
+			}
+			else if (skLog) Log(s:"SKFAIL ", d:t, s:" p", d:p, s:" place ", d:skTgt[p], s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16);
+			skTgt[p] = -1;
+		}
+		skWalkEnd[p] = 0;
+	}
+	if (t < skPause[p]) return;
+	// a place it only meant to look into is done as soon as it has been seen: on to the next without stopping
+	if (skTgt[p] >= 0 && !skThor[p] && t - skSeen[skTgt[p]] < SK_STALE / 2) skTgt[p] = -1;
+	if (skTgt[p] >= 0 && skWalk[p])
+	{
+		if (!sk_walk_stalled(p, t)) return;
+		// stalled (seek-ability.acs): the place and its area are given up, as after a refused walk
+		if (skLog) Log(s:"SKSTALL ", d:t, s:" p", d:p, s:" place ", d:skTgt[p], s:" area ", d:skMyArea[p], s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16);
+		sk_stop(p);
+		sk_seen(skTgt[p], t);
+		skTgt[p] = -1;
+		if (skMyArea[p] >= 0) { sk_bad_add(p, skMyArea[p], t); skClaim[skMyArea[p]] = 0; skLastArea[p] = skMyArea[p]; skMyArea[p] = -1; }
+	}
+	sk_next(p, t);
+}
+
+// ---- looking round a place (where a hider was last seen, or where a sound came from)
+
+// The bot walks to the spot nearest a point and, once there, looks round it for `secs` seconds.
+// why: 1 it lost a hider there, 2 it heard something there.
+function void sk_around_begin (int p, int t, int x, int y, int z, int secs, int why)
+{
+	skMode[p] = SK_MODE_AROUND;
+	skAr[SK_AR_X][p] = x; skAr[SK_AR_Y][p] = y; skAr[SK_AR_Z][p] = z;
+	skAr[SK_AR_SECS][p] = secs; skAr[SK_AR_END][p] = 0; skAr[SK_AR_T0][p] = t;
+	skTgt[p] = -1;
+	skPause[p] = 0;
+	skWalkEnd[p] = 0;
+	skLookKind[p] = 0; skLookUntil[p] = t + Random(20, 40);
+	int s = sk_spot_at(x, y, z);
+	if (s < 0 || !sk_go(p, s)) skAr[SK_AR_END][p] = t + secs * 35;          // no way there: it looks round where it is
+	if (skLog) Log(s:"SKAROUND ", d:t, s:" p", d:p, s:" why ", d:why, s:" at ", d:x, s:" ", d:y, s:" ", d:z, s:" for ", d:secs, s:" s");
+}
+
+// One tic of it: the walk there, then short walks to places close by that nobody has just looked at, with
+// stops and looks about; when the time is up, back to the search.
+function void sk_around (int p, int t)
+{
+	if (t >= skLookUntil[p]) sk_look_pick(p, t);
+	int yaw = skLookYaw[p];
+	if (skLookKind[p] == 0 && skWalk[p]) yaw = skMoveAng[p];
+	sk_view(p, yaw, skLookPitch[p], SK_TURN_LOOK + 0.01, SK_PITCH_MAX);
+	sk_mark(p, t);
+	if (skWalkEnd[p] || (!skAr[SK_AR_END][p] && t - skAr[SK_AR_T0][p] > SK_AROUND_WALK))
+	{
+		if (!skAr[SK_AR_END][p]) skAr[SK_AR_END][p] = t + skAr[SK_AR_SECS][p] * 35;           // there: the look round begins
+		skWalkEnd[p] = 0;
+		skPause[p] = t + Random(8, 30);
+		skLookUntil[p] = 0;
+	}
+	if (skAr[SK_AR_END][p] && t >= skAr[SK_AR_END][p])
+	{
+		if (skLog) Log(s:"SKGIVEUP ", d:t, s:" p", d:p, s:" after ", d:(t - skAr[SK_AR_T0][p]) / 35, s:" s");
+		skMode[p] = SK_MODE_SEARCH;
+		skMyArea[p] = -1;                    // it starts again from where it stands
+		return;
+	}
+	if (skWalk[p] || t < skPause[p] || !skAr[SK_AR_END][p]) return;
+	int c = sk_spot_at(skAr[SK_AR_X][p], skAr[SK_AR_Y][p], skAr[SK_AR_Z][p]);
+	if (c >= 0)
+	{
+		int pl = sk_spl(c);
+		int n0 = skNear0[skN0 + pl], cnt = skNear0[skN0 + pl + 1] - n0;
+		for (int k = 0; k < 4 && cnt > 0; k++)
+		{
+			int q = skNear[skNB + n0 + Random(0, cnt - 1)];
+			int s = sk_prep(q);
+			if (t - skSeen[q] < 175) continue;
+			if (sk_abs(sk_sx(s) - skAr[SK_AR_X][p]) + sk_abs(sk_sy(s) - skAr[SK_AR_Y][p]) > SK_AROUND_REACH) continue;
+			if (sk_go(p, s)) return;
+		}
+	}
+	skPause[p] = t + Random(15, 35);
+	skLookUntil[p] = 0;
+}
+
+// The zones the bots take for open this round, by number (1 = the zone table's first), to set against the zone
+// script's own "ZONES round ... open ..." line.
+function void sk_zone_log (int t)
+{
+	if (!skZG) return;
+	str open_ = "";
+	int zones = skMap[skM * SK_MF + SK_M_ZONES];
+	for (int z = 1; z <= zones; z++)
+		if (sk_zone_global(skZG, SK_ZG_LASTOPEN + z - 1) == sk_zone_global(skZG, SK_ZG_ROUND)) open_ = StrParam(s:open_, d:z, s:" ");
+	Log(s:"SKZONES ", d:t, s:" of ", d:zones, s:" open: ", s:open_);
+}
+
+// The coverage of the open areas: places, those looked at this round, those looked at within SK_STALE.
+function void sk_cover_log (int t)
+{
+	int total = 0, ever = 0, fresh = 0;
+	for (int a = 0; a < skAN; a++)
+	{
+		if (!skAreaOpenNow[a]) continue;
+		for (int pl = sk_apl0(a); pl < sk_apl0(a + 1); pl++)
+		{
+			total++;
+			if (skSeen[pl] != SK_NEVER) ever++;
+			if (t - skSeen[pl] <= SK_STALE) fresh++;
+		}
+	}
+	Log(s:"SKCOV ", d:t, s:" secs ", d:(t - skRoundT0) / 35, s:" places ", d:total, s:" seen ", d:ever, s:" fresh ", d:fresh);
+}

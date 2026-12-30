@@ -1,0 +1,198 @@
+// bots/seek-test.acs
+// System: chaoscore-hns
+// Seeker bots (work in progress), test hooks: scripted puppets on the hiding team (stand, walk, vanish, taunt, fire), a status line per player and a camera, for bots/tests/seektest.py (included by bots/SEEKER.acs).
+//
+// Every hook is started with pukename from the server console or an offline game's console. None is NET, so no
+// client of a server can start one.
+
+#define SK_CAM_TID 9871
+
+int skTestKeys[SK_MAXP];          // keys a hook holds down for a puppet
+int skTestKeyTics[SK_MAXP];
+int skCam[5];                     // the camera: mode, player, distance behind, height, yaw
+
+// A puppet that is not a seeker: it stands, or walks where SK_Walk sent it, looking the way it walks.
+function int sk_scripted (int p, int t)
+{
+	int keys = 0;
+	if (skWalk[p]) sk_view(p, skMoveAng[p], 0, SK_TURN_LOOK, SK_PITCH_MAX);
+	if (skWalkEnd[p])
+	{
+		Log(s:"SKWALKEND ", d:t, s:" p", d:p, s:" state ", d:skWalkEnd[p]);
+		skWalkEnd[p] = 0;
+	}
+	if (skTestKeyTics[p] > 0) { skTestKeyTics[p]--; keys = skTestKeys[p]; }
+	return sk_move(p, keys);
+}
+
+// Stands player p at a point, or, where he does not fit there, on the spot of the search data nearest to it
+script "SK_Put" (int p, int x, int y, int z)
+{
+	if (!SetActivatorToPlayer(p)) terminate;
+	sk_stop(p);
+	int ok = SetActorPosition(0, x << 16, y << 16, z << 16, 0);
+	if (!ok)
+	{
+		if (sk_init())
+		{
+			int s = sk_spot_at(x, y, z);
+			if (s >= 0) ok = 2 * SetActorPosition(0, sk_sx(s) << 16, sk_sy(s) << 16, sk_sz(s) << 16, 0);
+		}
+	}
+	SetActorVelocity(0, 0, 0, 0, 0, 0);
+	Log(s:"SKPUT ", d:Timer(), s:" p", d:p, s:" ok ", d:ok, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16);
+}
+
+// Turns puppet p to face deg degrees
+script "SK_Face" (int p, int deg)
+{
+	if (!SetActivatorToPlayer(p)) terminate;
+	skViewAng[p] = ((deg << 16) / 360) & 0xFFFF;
+	skLookYaw[p] = skViewAng[p];
+	skMoveAng[p] = skViewAng[p];
+	SetActorAngle(0, skViewAng[p]);
+}
+
+// Puppet p walks to the spot nearest a point
+script "SK_Walk" (int p, int x, int y, int z)
+{
+	if (!SetActivatorToPlayer(p) || !sk_init()) terminate;
+	int s = sk_spot_at(x, y, z);
+	int ok = sk_go(p, s);
+	Log(s:"SKWALK ", d:Timer(), s:" p", d:p, s:" spot ", d:s, s:" ok ", d:ok);
+}
+
+int skTestHold[SK_MAXP];
+
+// The puppet bot keeps pressing movement keys even with APROP_Speed zero. Pin its test actor to the chosen
+// spot each tic; a frozen hider that wandered out of the tunnel before the search arrived spoiled the trial.
+script "SK_TestHold" (int p)
+{
+	int x = GetActorX(0), y = GetActorY(0), z = GetActorZ(0);
+	while (skTestHold[p])
+	{
+		if (!SetActivatorToPlayer(p)) terminate;
+		SetActorVelocity(0, 0, 0, 0, 0, 0);
+		SetActorPosition(0, x, y, z, 0);
+		Delay(1);
+	}
+}
+
+// Player p acts as a player's key would: 1 vanish, 2 visible again, 3 taunt, 4 hold fire for arg tics; 5: his health is set to arg; 6: he dies;
+// 7 (seeker bot p): notices hider arg at once (a chase test that does not depend on the sight test); 8: invulnerable (arg 1) or
+// not (arg 0), for a chase test that goes on after he is hit (the game holds a hider's health at his class's most): the
+// actor's INVULNERABLE flag, which lasts until taken; 9: hold a test hider still (arg 1) or release it (arg 0)
+script "SK_Act" (int p, int what, int arg)
+{
+	if (!SetActivatorToPlayer(p)) terminate;
+	if (what == 1 && !CheckInventory("isVanished")) ACS_NamedExecuteAlways("HNS_Vanish", 0);
+	if (what == 2 && CheckInventory("isVanished")) ACS_NamedExecuteAlways("HNS_Visible", 0);
+	if (what == 3) ACS_NamedExecuteAlways("HNS_Taunt", 0, 1, 1);
+	if (what == 4) { skTestKeys[p] = SK_K_FIRE; skTestKeyTics[p] = arg; }
+	if (what == 5) SetActorProperty(0, APROP_Health, arg);
+	if (what == 6) DamageThing(0, 0);                       // dead at once
+	// the actor's own flag, not PROP_INVULNERABILITY: that is a 30 s power, and taken and given again to renew it the
+	// hider was killed in the gap (chase runs chn-D8-2, 2026-12-11). Telefrag damage (a crusher's 'squished') still kills.
+	if (what == 8) SetActorProperty(0, APROP_Invulnerable, arg);
+	if (what == 9)
+	{
+		SetActorProperty(0, APROP_Speed, arg ? 0 : 1.0);
+		if (arg && !skTestHold[p]) { skTestHold[p] = 1; ACS_NamedExecuteAlways("SK_TestHold", 0, p); }
+		if (!arg) skTestHold[p] = 0;
+	}
+	if (what == 7) { sk_notice(p, arg, Timer(), 0, 1.0); skNoticeAt[p] = Timer(); }   // seeker p notices hider arg now
+	Log(s:"SKACT ", d:Timer(), s:" p", d:p, s:" act ", d:what);
+}
+
+// One line per player in the game, the spectating bots too (PlayerInGame is false for a spectator)
+script "SK_Info" (void)
+{
+	for (int p = 0; p < SK_MAXP; p++)
+	{
+		if (!PlayerInGame(p) && !PlayerIsBot(p)) continue;
+		if (!SetActivatorToPlayer(p)) continue;
+		Log(s:"SKINFO p", d:p, s:" '", n:p + 1, s:"' bot ", d:PlayerIsBot(p), s:" team ", d:GetPlayerInfo(p, PLAYERINFO_TEAM),
+			s:" class ", d:PlayerClass(p), s:" spec ", d:PlayerIsSpectator(p), s:" hp ", d:GetActorProperty(0, APROP_Health),
+			s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16,
+			s:" mode ", d:skMode[p], s:" area ", d:skMyArea[p], s:" place ", d:skPl[p],
+			s:" alpha ", f:GetActorProperty(0, APROP_Alpha), s:" vanished ", d:CheckInventory("isVanished"));
+	}
+	SetActivator(0, AAPTR_NULL);
+	Log(s:"SKINFOEND ", d:Timer(), s:" round ", d:skRound, s:" state ", d:GetGamemodeState());
+}
+
+// Inspect a close missed hider: physical sight, the seeker's view test, and its current walk/aim.
+script "SK_TestSight" (int p, int h)
+{
+	if (!SetActivatorToPlayer(p)) terminate;
+	int direct = CheckSight(SK_BASE_TID + p, SK_BASE_TID + h, 0);
+	int seen = sk_sees(p, h, SK_SIGHT, SK_VIEW_CONE);
+	int ring = ACS_ExecuteWithResult(853, 13, 0, 0);
+	Log(s:"SKTESTSIGHT ", d:Timer(), s:" p", d:p, s:" h", d:h, s:" direct ", d:direct,
+		s:" seen ", d:seen, s:" yaw ", f:skViewAng[p], s:" toward ", f:VectorAngle(GetActorX(SK_BASE_TID + h) - GetActorX(0), GetActorY(SK_BASE_TID + h) - GetActorY(0)),
+		s:" pitch ", f:skViewPitch[p], s:" mode ", d:skMode[p], s:" walk ", d:skWalk[p], s:" goal ", d:skGoal[p], s:" ring ", d:ring);
+}
+
+// Inspect a scripted wall during a fixed-hider trial: the measured planes and the seeker's gate test.
+script "SK_TestGate" (int p)
+{
+	if (!SetActivatorToPlayer(p)) terminate;
+	for (int i = skGt0; i < skGt0 + skGtN; i++)
+	{
+		int w = skGate[i * SK_GF + 2], tag = w & 0x7FFF;
+		if (tag != 59 && tag != 60) continue;
+		int v = skGate[i * SK_GF + 5], x = 0, y = 0;
+		if (v) { x = ((v >> 16) & 0xFFFF) + skX0; y = (v & 0xFFFF) + skY0; }
+		Log(s:"SKTESTGATE ", d:Timer(), s:" p", d:p, s:" tag ", d:tag,
+			s:" floor ", d:GetSectorFloorZ(tag, x, y) >> 16,
+			s:" ceiling ", d:GetSectorCeilingZ(tag, x, y) >> 16,
+			s:" open ", d:sk_gate_open(i),
+			s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16);
+	}
+}
+
+// Everybody's view: mode 0 their own eyes; 1 a camera at (x, y, z) set by SK_CamAt; 2 a camera `dist` behind and
+// `h` above player p that turns toward the nearest seeker bot p has in sight (the hunted hider's view); 3 the
+// same camera turning with p's own view (over a seeker's shoulder)
+script "SK_Cam" (int mode, int p, int dist, int h)
+{
+	skCam[0] = mode; skCam[1] = p; skCam[2] = dist; skCam[3] = h;
+	if (mode == 0) { ChangeCamera(0, 1, 0); terminate; }
+	if (!ThingCount(T_NONE, SK_CAM_TID)) SpawnForced("SecurityCamera", 0, 0, 0, SK_CAM_TID, 0);
+	ChangeCamera(SK_CAM_TID, 1, 0);
+}
+
+// The camera of mode 1: at (x, y, z), facing packed = degrees * 100 + degrees down
+script "SK_CamAt" (int x, int y, int z, int packed)
+{
+	if (!ThingCount(T_NONE, SK_CAM_TID)) SpawnForced("SecurityCamera", 0, 0, 0, SK_CAM_TID, 0);
+	SetActorPosition(SK_CAM_TID, x << 16, y << 16, z << 16, 0);
+	SetActorAngle(SK_CAM_TID, ((packed / 100) << 16) / 360);
+	SetActorPitch(SK_CAM_TID, ((packed % 100) << 16) / 360);
+}
+
+// Modes 2 and 3, every tic (from SK_Loop)
+function void sk_cam_tick (void)
+{
+	if (skCam[0] < 2 || !PlayerInGame(skCam[1])) return;
+	if (!SetActivatorToPlayer(skCam[1])) return;
+	int x = GetActorX(0), y = GetActorY(0), z = GetActorZ(0);
+	int best = -1, bd = 0x7FFFFFFF;
+	for (int q = 0; q < SK_MAXP && skCam[0] == 2; q++)
+	{
+		if (!sk_is_seeker_bot(q) || GetActorProperty(SK_BASE_TID + q, APROP_Health) <= 0) continue;
+		int d = VectorLength(GetActorX(SK_BASE_TID + q) - x, GetActorY(SK_BASE_TID + q) - y) >> 16;
+		if (d < bd && CheckSight(0, SK_BASE_TID + q, 0)) { bd = d; best = q; }
+	}
+	if (skCam[0] == 3) skCam[4] = (skCam[4] + FixedMul(sk_adiff(GetActorAngle(0), skCam[4]), 0.5)) & 0xFFFF;
+	else if (best >= 0)
+	{
+		int want = VectorAngle(GetActorX(SK_BASE_TID + best) - x, GetActorY(SK_BASE_TID + best) - y);
+		skCam[4] = (skCam[4] + FixedMul(sk_adiff(want, skCam[4]), 0.15)) & 0xFFFF;
+	}
+	int cx = x - skCam[2] * cos(skCam[4]), cy = y - skCam[2] * sin(skCam[4]);
+	SetActorPosition(SK_CAM_TID, cx, cy, z + (skCam[3] << 16), 0);
+	SetActorAngle(SK_CAM_TID, skCam[4]);
+	SetActorPitch(SK_CAM_TID, 0.02);
+	SetActivator(0, AAPTR_NULL);
+}

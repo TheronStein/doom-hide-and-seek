@@ -1,0 +1,362 @@
+// bots/seek-fight.acs
+// System: chaoscore-hns
+// Seeker bots (work in progress), the chase and the fight: the aim (rate-limited, with an error that wanders), the class weapon and when its trigger is pulled, how near the seeker comes, and what it does when the hider gets out of sight (included by bots/SEEKER.acs).
+//
+// The aim goes to where the seeker saw the hider last (seek-sense.acs sk_track): through a wall it does not follow
+// him, it stays on the corner he went round for a moment and then looks the way the seeker walks.
+
+#define SK_AIM_ERR 0.011          // the aim wanders up to this far off him either side (4 degrees) at hns_bot_aim 100
+#define SK_AIM_EASE 0.18          // share of the way to the next error done in a tic
+#define SK_AIM_SPEED 12           // a hider this fast (units a tic) doubles the error; a vanished one doubles it again
+#define SK_FIRE_DELAY_MIN 4       // tics between turning on a hider and the first shot ...
+#define SK_FIRE_DELAY_MAX 10
+#define SK_MELEE_RUSH 260         // a Berserker this near and on his level runs straight at him
+#define SK_MELEE_LEVEL 40.0
+#define SK_STRAFE_STEP 72         // the sidestep at stand-off needs ground this far to that side
+#define SK_RUN_FAR 2048           // a seen hider nearer than this, on open ground on the bot's level, is run at straight
+#define SK_RUN_STEP 48            // ... the ground checked every this far along the line
+#define SK_RUN_RECHECK 5          // ... and again every this many tics
+
+// per seeker class: Hunter, Scouter, Berserker, Terminator, Polymorphist, Tactician
+str skWpNear[6] = { "HunterShotgun", "ScoutPistol", "BerserkerFists", "TerminatorPlasmaRifle", "PolyShotgun", "Tactician_Machinegun" };
+str skWpFar[6] = { "HunterChaingun", "ScoutPistol", "BerserkerFists", "TerminatorPlasmaRifle", "PolyShotgun", "Tactician_Machinegun" };
+#define SK_WP_SWITCH 0
+#define SK_WP_RANGE 1
+#define SK_WP_STAND 2
+#define SK_WP_MISS 3
+#define SK_WP_SPEED 4
+int skWp[5][6] = {
+	{ 450, 0, 0, 0, 0, 0 },                 // SWITCH: further than this, the far weapon (0: one weapon)
+	{ 1700, 2400, 106, 1300, 900, 1500 },   // RANGE: no shot from further off
+	{ 200, 380, 0, 320, 180, 300 },         // STAND: with a shot it comes no nearer than this (0: it closes in, a melee class)
+	{ 26, 15, 48, 30, 36, 26 },             // MISS: the trigger is pulled while the aim passes within this of his middle (units)
+	{ 0, 0, 0, 40, 0, 0 } };                // SPEED: the shot's speed (units a tic), it aims ahead of him; 0 hits at once
+
+#define SK_FT_AIMEY 0             // the aim's error now (yaw, pitch) ...
+#define SK_FT_AIMEP 1
+#define SK_FT_AIMTY 2             // ... and the one it drifts to
+#define SK_FT_AIMTP 3
+#define SK_FT_AIMNEXT 4           // when the next one is rolled
+#define SK_FT_FIREAT 5            // no shot before this tic
+#define SK_FT_FIREHOLD 6          // the trigger stays down until this tic
+#define SK_FT_STRAFE 7            // -1 left, 0 stands, 1 right
+#define SK_FT_STRAFEUNTIL 8
+#define SK_FT_WPT 9               // when it last changed weapon
+#define SK_FT_RUNAT 10            // when the straight way to him is checked next
+#define SK_FT_RUN 11              // ... and whether it was clear
+#define SK_FT_LOWAT 12            // when the close rush's line is checked for crouch-only cells next ...
+#define SK_FT_LOW 13              // ... and whether it holds one
+int skFt[14][SK_MAXP];            // per seeker: the fight
+
+function void sk_fight_begin (int p, int t)
+{
+	skFt[SK_FT_AIMEY][p] = 0; skFt[SK_FT_AIMEP][p] = 0; skFt[SK_FT_AIMNEXT][p] = 0;
+	skFt[SK_FT_FIREAT][p] = t + Random(SK_FIRE_DELAY_MIN, SK_FIRE_DELAY_MAX);
+	skFt[SK_FT_FIREHOLD][p] = 0;
+	skFt[SK_FT_STRAFE][p] = 0; skFt[SK_FT_STRAFEUNTIL][p] = 0;
+	skFt[SK_FT_RUNAT][p] = 0; skFt[SK_FT_LOWAT][p] = 0;
+	skAb[AB_VM][p] = 0; skAb[AB_VUP][p] = 0;          // no way up left over from the last chase
+	if (skAb[AB_HP][p] == 3) { sk_high_end(p, t, "seen"); sk_high_down(p, t, 0); }   // seen from up there: still the way down
+	// seen on its way up: a jetpack's flight goes on onto the high place, so the way down is set from there
+	else if (skAb[AB_HP][p] == 2) { sk_high_end(p, t, "seen"); sk_high_down(p, t, 1); }
+	skAb[AB_HP][p] = 0;                                // nor a high place it was going to look at (seek-high.acs)
+}
+
+// Is there ground a sidestep to that side (1 right, -1 left of the view)? A spot of the data close to where the
+// step ends, on the bot's level.
+function int sk_ground_beside (int p, int side)
+{
+	int a = skViewAng[p] - side * 0.25;
+	int x = (GetActorX(0) + SK_STRAFE_STEP * cos(a)) >> 16, y = (GetActorY(0) + SK_STRAFE_STEP * sin(a)) >> 16, z = GetActorZ(0) >> 16;
+	int s = sk_spot_at(x, y, z);
+	if (s < 0) return 0;
+	return sk_abs(sk_sx(s) - x) + sk_abs(sk_sy(s) - y) < 80 && sk_abs(sk_sz(s) - z) < 24;
+}
+
+// Is the straight way to him (x, y, z map units) open ground? A navigation cell under every SK_RUN_STEP of the
+// line (NV_Call op 11), each within a step of the one before: no hole, ledge or pit between. He is in sight, so no
+// wall is.
+function int sk_run_clear (int p, int t, int x, int y, int z)
+{
+	if (t < skFt[SK_FT_RUNAT][p]) return skFt[SK_FT_RUN][p];
+	skFt[SK_FT_RUNAT][p] = t + SK_RUN_RECHECK;
+	skFt[SK_FT_RUN][p] = 0;
+	int x0 = GetActorX(0) >> 16, y0 = GetActorY(0) >> 16, lz = GetActorZ(0) >> 16;
+	int n = VectorLength(x - x0, y - y0) / SK_RUN_STEP;
+	for (int i = 1; i <= n; i++)
+	{
+		int c = ACS_NamedExecuteWithResult("NV_Call", 11, x0 + (x - x0) * i / n, y0 + (y - y0) * i / n, lz);
+		if (c < 0) return 0;
+		int cz = nv(7, c, 2);
+		if (sk_abs(cz - lz) > 24) return 0;
+		if (nv(7, c, 3) & 0x1000000) return 0;     // room for a crouched body only: the walker crouches through it
+		lz = cz;
+	}
+	if (sk_abs(lz - z) > 24) return 0;
+	skFt[SK_FT_RUN][p] = 1;
+	return 1;
+}
+
+// Does the close rush's straight line to him (x, y map units) cross a cell with room for a crouched body only, his
+// own or the bot's included? The rush stops the walker, whose crouch key comes with its steps (navwalk NX_CROUCH),
+// so the rush holds crouch itself: standing, it pushed at the slot's lintel 96 units from a crouched hider
+// (TARNHILL window slot, 2026-12-09).
+function int sk_rush_low (int p, int t, int x, int y)
+{
+	if (t < skFt[SK_FT_LOWAT][p]) return skFt[SK_FT_LOW][p];
+	skFt[SK_FT_LOWAT][p] = t + SK_RUN_RECHECK;
+	skFt[SK_FT_LOW][p] = 0;
+	int x0 = GetActorX(0) >> 16, y0 = GetActorY(0) >> 16, lz = GetActorZ(0) >> 16;
+	int n = VectorLength(x - x0, y - y0) / SK_RUN_STEP + 1;
+	for (int i = 0; i <= n; i++)
+	{
+		int c = ACS_NamedExecuteWithResult("NV_Call", 11, x0 + (x - x0) * i / n, y0 + (y - y0) * i / n, lz);
+		if (c >= 0)
+		{
+			if (nv(7, c, 3) & 0x1000000) { skFt[SK_FT_LOW][p] = 1; return 1; }
+			lz = nv(7, c, 2);
+		}
+	}
+	return 0;
+}
+
+// Off the walk data (SEEKER.acs sk_off_tick) with him in sight or seen in the last SK_OFF_KNOWN tics: straight at
+// where it sees him, or saw him last, on its own keys (seek-ability.acs sk_off_keys): a jump at what stops it, a
+// crouch into a low hole near him, a sidestep for a class that keeps its distance. The walk had none to give it
+// there and it stood. Avoid a deep drop unless the target is below.
+// -1: not off the data, or nobody to go after; else its keys.
+#define SK_OFF_KNOWN 105
+#define SK_OFF_NEAR 48
+function int sk_off_chase (int p, int t, int seen, int d, int stand)
+{
+	if (!skAb[AB_OFFT][p]) return -1;
+	if (!seen) if (t - skSaw[SK_SAW_K][p] > SK_OFF_KNOWN) return -1;
+	int hx = skSaw[SK_SAW_X][p] >> 16, hy = skSaw[SK_SAW_Y][p] >> 16, hz = skSaw[SK_SAW_Z][p] >> 16;
+	int dx = (hx << 16) - GetActorX(0), dy = (hy << 16) - GetActorY(0);
+	int flat = VectorLength(dx, dy) >> 16;
+	if (!seen) if (flat < SK_OFF_NEAR) return -1;        // where he was last seen, and he is not: the look round is the search's
+	int a = VectorAngle(dx, dy);
+	// It stood SK_OFF_LOOK tics while after him: the way to him does not move it, so it gives way to sk_off_back's
+	// steering, past the look (it has been looking at him), and never stands longer than that look.
+	if ((skAb[AB_OFFS][p] >> 16) >= SK_OFF_LOOK)
+	{
+		if (skAb[AB_OL][p] == -1)
+		{
+			skAb[AB_OL][p] = t - SK_OFF_LOOK; skAb[AB_OSP][p] = 0;
+			if (skLog) Log(s:"SKOFFGIVE ", d:t, s:" p", d:p, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16);
+		}
+		return -1;
+	}
+	int inrange = 0;
+	if (seen) if (stand) if (d < stand) inrange = 1;
+	// The way to him on a curved ledge crosses the drop: the nearest heading that keeps it up here, if there is one,
+	// checked before it takes over, so a ledge with no way on leaves the bot to sk_off_back (fin1-l3 2026-12-11: a
+	// Berserker took over and gave up every tic and stood 892 tics).
+	if (!inrange) if (hz > (GetActorZ(0) >> 16) - SK_OFF_FALL)
+	{
+		a = sk_off_way(a);
+		if (a < 0) return -1;
+	}
+	sk_stop(p);
+	if (skAb[AB_OL][p] != -1)                             // -1: after him off the data (once a stop: SKOFFCHASE)
+		if (skLog) Log(s:"SKOFFCHASE ", d:t, s:" p", d:p, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16,
+			s:" after p", d:skFoe[p], s:" at ", d:hx, s:" ", d:hy, s:" ", d:hz, s:" seen ", d:seen);
+	skAb[AB_OL][p] = -1;
+	if (inrange)                                          // in its range: a sidestep, not off an edge
+	{
+		int side = 1 - 2 * ((t / 20) & 1);
+		if (sk_off_cliff(skViewAng[p] - side * 0.25)) side = -side;
+		if (sk_off_cliff(skViewAng[p] - side * 0.25)) return 0;
+		if (side > 0) return 70 << 8;
+		return (70 << 8) | SK_K_LEFT;
+	}
+	int keys = sk_off_keys(p, a) | sk_off_hop(p, t);
+	if (d < SK_MELEE_RUSH) if (sk_rush_low(p, t, hx, hy)) keys |= SK_K_CROUCH;
+	return keys;
+}
+
+
+// One tic of the chase. The keys of its own (fire, a rush, a sidestep) for sk_move.
+function int sk_chase (int p, int t)
+{
+	int d = sk_track(p, t);
+	if (d < 0) { sk_chase_end(p, t, 1); return 0; }
+	int seen = d > 0;
+	d--;
+	int c = PlayerClass(p) - SK_SEEKER_CLASS;
+	if (c < 0 || c > 5) c = 0;
+	int lost = t - skSaw[SK_SAW_T][p];
+	int h = skFoe[p], tid = SK_BASE_TID + h;
+	int keys = 0;
+	// out of its sight: while the team still knows where he is, so does it (seek-sense.acs sk_know_live)
+	int tracked = 0;
+	if (!seen) tracked = sk_team_track(p, h, t);
+	if (tracked) if (lost > 35) if (((t + p) % 35) == 0) if (sk_hunt_cut(p, t, h)) return 0;     // others nearer: cut him off
+
+	// the weapon
+	str want = skWpNear[c];
+	int speed = skWp[SK_WP_SPEED][c], range = skWp[SK_WP_RANGE][c], stand = skWp[SK_WP_STAND][c], miss = skWp[SK_WP_MISS][c];
+	if (skWp[SK_WP_SWITCH][c])
+	{
+		int far = CheckWeapon(skWpFar[c]);
+		if (seen)
+		{
+			if (d > skWp[SK_WP_SWITCH][c] + 80) far = 1;
+			if (d < skWp[SK_WP_SWITCH][c] - 80) far = 0;
+		}
+		if (far) want = skWpFar[c];
+	}
+	if (sk_ability_weapon(p, c)) { want = skAbWeapon; speed = skAbSpeed; range = skAbRange; stand = skAbStand; }
+	if (!CheckWeapon(want))
+	{
+		if (t - skFt[SK_FT_WPT][p] > 40) { SetWeapon(want); skFt[SK_FT_WPT][p] = t; }
+	}
+
+	// the aim: where it saw him last, ahead of him for a shot that takes time, off by an error that wanders
+	int lead = 0;
+	if (seen && speed) lead = d * 8 / (speed * 10);            // four fifths of the shot's flight
+	sk_foe_dir(p, t, lead);
+	int yaw = skQAng, pitch = skQPitch, dist = skQDist;
+	if (t >= skFt[SK_FT_AIMNEXT][p])
+	{
+		int amp = SK_AIM_ERR / 100 * GetCVar("hns_bot_aim");
+		int hs = VectorLength(skSaw[SK_SAW_VX][p], skSaw[SK_SAW_VY][p]) >> 16;
+		amp += amp * hs / SK_AIM_SPEED;
+		if (GetActorProperty(tid, APROP_Alpha) < 0.9) amp *= 2;
+		skFt[SK_FT_AIMTY][p] = Random(-amp, amp);
+		skFt[SK_FT_AIMTP][p] = Random(-amp, amp) / 2;
+		skFt[SK_FT_AIMNEXT][p] = t + Random(8, 22);
+	}
+	skFt[SK_FT_AIMEY][p] += FixedMul(skFt[SK_FT_AIMTY][p] - skFt[SK_FT_AIMEY][p], SK_AIM_EASE);
+	skFt[SK_FT_AIMEP][p] += FixedMul(skFt[SK_FT_AIMTP][p] - skFt[SK_FT_AIMEP][p], SK_AIM_EASE);
+	// A use the walker pressed at a switch is dropped while the view is on him (sk_move) and pressed late once the
+	// view comes round to the switch: the view goes there. Kept on him, it never came round, and seekers that saw him
+	// on DEATHROW's walkway from the hall below pressed the access panel 30 times in 4 minutes (reach-s1, 2026-12-11).
+	if (skUse[0][p]) sk_view(p, skUse[1][p], 0, SK_TURN_FIGHT, SK_PITCH_FIGHT);
+	else if (lost > 20)
+	{
+		if (skWalk[p]) { yaw = skMoveAng[p]; pitch = 0; }          // he is round a corner: it looks where it goes
+		sk_view(p, yaw, pitch, SK_TURN_FIGHT, SK_PITCH_FIGHT);
+	}
+	else sk_view(p, yaw + skFt[SK_FT_AIMEY][p], pitch + skFt[SK_FT_AIMEP][p], SK_TURN_FIGHT, SK_PITCH_FIGHT);
+	if (seen) skCellScanT[p] = 0;
+	if (!seen && tracked && dist < 192 && sk_in_cell_room()
+		&& (!skCellScanDone[p] || t - skCellScanDone[p] > 350))
+	{
+		if (skCellScanT[p] <= t)
+		{
+			skCellScanT[p] = t + 70;
+			skCellScanYaw[p] = skViewAng[p];
+			if (skLog) Log(s:"SKCELLSCAN ", d:t, s:" p", d:p, s:" near p", d:h);
+		}
+		sk_stop(p);
+		sk_cell_scan(p, t);
+		if (t + 1 >= skCellScanT[p]) skCellScanDone[p] = t;
+		return keys;
+	}
+
+	// the trigger: while it sees him, in range, and the aim passes near enough
+	if (seen)
+	{
+		if (d <= range)
+		{
+			int offY = sk_abs(sk_adiff(yaw, skViewAng[p])), offP = sk_abs(pitch - skViewPitch[p]);
+			if (offY < 0.2)
+			{
+				if ((FixedMul(dist, sin(offY)) >> 16) < miss)
+					if ((FixedMul(dist, sin(offP)) >> 16) < miss + 40)
+						if (t >= skFt[SK_FT_FIREAT][p]) skFt[SK_FT_FIREHOLD][p] = t + Random(3, 8);
+			}
+		}
+		sk_ability_use(p, t, c, d);
+	}
+	if (t < skFt[SK_FT_FIREHOLD][p]) { keys |= SK_K_FIRE; if (seen) skAb[AB_FIRE][p]++; }
+	// Radar can start a chase while the gear-room wall is shut. The ordinary chase tests whether
+	// the hider's spot is reachable and falls back to the north side of the wall, forever. Step
+	// on its opening plate first; this also takes priority over a jetpack hop at the shut wall.
+	int plate = sk_gear_plate(skSaw[SK_SAW_X][p] >> 16, skSaw[SK_SAW_Y][p] >> 16);
+	if (plate >= 0)
+	{
+		if (!skWalk[p] || skGoal[p] != plate) sk_go(p, plate);
+		skWalkEnd[p] = 0;
+		return keys;
+	}
+
+	// Off the walk data and he is not above it: after him on its own legs (seek-ability.acs sk_off_keys), before the
+	// jetpack. A Scouter on DEATHROW's yard ledge with him flew short hops along it and stood to refuel between them.
+	// Not in the middle of a way up: it ends itself (sk_vm_chase: reached, fell, time). Taken from it here, a leap that
+	// landed on DEATHROW's 269 ledge kept AB_VM set for 3342 tics, and the Terminator could not stand to recharge (ex-S1)
+	int offk = -1;
+	if (!sk_jet_on(p)) if (!skAb[AB_VM][p])
+		if ((skSaw[SK_SAW_Z][p] - GetActorZ(0)) >> 16 <= SK_VM_RISE) offk = sk_off_chase(p, t, seen, d, stand);
+	if (offk >= 0) { skWalkEnd[p] = 0; return keys | offk; }
+	// the legs (a Scouter flying after him with its jetpack leaves them to seek-role.acs)
+	if (sk_jet_may(p)) if (sk_jet_chase(p, t, seen, d)) { skWalkEnd[p] = 0; return keys; }
+	if (sk_gr_chase(p, t, seen, keys)) { skWalkEnd[p] = 0; return skAb[AB_KEYS][p]; }      // the Hunter's grapple (seek-grapple.acs)
+	// up the class's way to a hider above it its legs do not reach (seek-ability.acs)
+	if (sk_vm_chase(p, t, seen)) { skWalkEnd[p] = 0; return keys | skAb[AB_KEYS][p]; }
+	offk = sk_off_chase(p, t, seen, d, stand);                 // off the walk data, him above and no way up taken
+	if (offk >= 0) { skWalkEnd[p] = 0; return keys | offk; }
+	if (sk_off_back(p, t)) return keys | skAb[AB_KEYS][p];   // off it with nobody to go after: back onto it
+	if (sk_below_hold(p, t, h)) return 0;                      // no way up to him: a door beyond him (seek-role.acs)
+	if (seen)
+	{
+		int level = sk_abs(GetActorZ(tid) - GetActorZ(0)) < SK_MELEE_LEVEL;
+		// Farther off it runs straight at him too while the way is open ground: the walker's route between cells
+		// weaves, and a chase along it went at two thirds of the class's run (2026-12-09). Nested ifs: acc's && does
+		// not short-circuit, and the ground check is the costly part.
+		int run = 0;
+		if (level)
+		{
+			if (d < SK_MELEE_RUSH) run = 1;
+			else if (d < SK_RUN_FAR) run = sk_run_clear(p, t, GetActorX(tid) >> 16, GetActorY(tid) >> 16, GetActorZ(tid) >> 16);
+		}
+		if (!stand)
+		{
+			if (run)
+			{
+				sk_stop(p);
+				skRePlan[p] = 0;                                     // a route at once when the way closes
+				if (sk_abs(sk_adiff(yaw, skViewAng[p])) < 0.1) keys |= 100;
+				if (d < SK_MELEE_RUSH)
+					if (sk_rush_low(p, t, GetActorX(tid) >> 16, GetActorY(tid) >> 16)) keys |= SK_K_CROUCH;
+			}
+			else sk_pursue_walk(p, t, 1);
+		}
+		else if (d < stand)
+		{
+			sk_stop(p);
+			if (t >= skFt[SK_FT_STRAFEUNTIL][p])
+			{
+				skFt[SK_FT_STRAFE][p] = Random(-1, 1);
+				if (skFt[SK_FT_STRAFE][p])
+					if (!sk_ground_beside(p, skFt[SK_FT_STRAFE][p])) skFt[SK_FT_STRAFE][p] = 0;
+				skFt[SK_FT_STRAFEUNTIL][p] = t + Random(10, 30);
+			}
+			if (skFt[SK_FT_STRAFE][p] > 0) keys |= 70 << 8;
+			if (skFt[SK_FT_STRAFE][p] < 0) keys |= (70 << 8) | SK_K_LEFT;
+		}
+		else if (run && d > stand + SK_MELEE_RUSH)
+		{
+			sk_stop(p);
+			skRePlan[p] = 0;
+			if (sk_abs(sk_adiff(yaw, skViewAng[p])) < 0.1) keys |= 100;
+		}
+		else sk_pursue_walk(p, t, 1);
+	}
+	else if (tracked) sk_pursue_walk(p, t, 1);                 // after him round corners, the walk planned anew as when seen
+	else
+	{
+		// lost since it last knew where he was (its own sight or the team's): to that place, then a look round it
+		int known = t - skSaw[SK_SAW_K][p];
+		sk_pursue_walk(p, t, 0);
+		int gone = known > SK_LOST_TICS;
+		if (skWalkEnd[p])
+			if (known > 10) gone = 1;
+		if (!skWalk[p])
+			if (known > 35) gone = 1;
+		if (gone) { sk_chase_end(p, t, 0); return 0; }
+	}
+	skWalkEnd[p] = 0;
+	return keys;
+}

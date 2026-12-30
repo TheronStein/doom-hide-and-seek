@@ -1,0 +1,186 @@
+// bots/seek-high.acs
+// System: chaoscore-hns
+// Seeker bots, the high-place search: searching, a seeker whose class has a way up goes to a take-off below a ledge or roof that only a class move reaches, goes up and looks round there (included by bots/SEEKER.acs).
+//
+// The places are the coverage check's "ledge or roof: class move only" gaps (tools/nav-coverage.py), with the take-offs
+// it found below them: tools/seek-build.py writes them as skHigh with the spot walked to first and which classes'
+// moves clear the rise. Nothing of a map is hand-placed. The way up is the chase's own (seek-ability.acs sk_vm_chase:
+// the Berserker's wall climb, the Terminator's charge jump, the Tactician's double jump), the Scouter's is its jetpack
+// (seek-role.acs sk_jet_begin); the way down after is sk_vm_down's. A gap one seeker has gone up to is left to the
+// others for SK_HIGH_STALE, so the team spreads over them.
+
+#define SK_HIGH_EVERY (35 * 8)    // a searching seeker asks for a high place this often
+#define SK_HIGH_NEAR 1500         // ... one whose take-off is this near (|x| + |y|) ...
+#define SK_HIGH_STALE (35 * 90)   // ... and no seeker went up to its gap for this long
+#define SK_HIGH_WALK (35 * 20)    // the most tics the walk to its spot takes
+#define SK_HIGH_LOOK 105          // tics it looks round up there
+#define SK_HIGH_TICS (35 * 40)    // the whole of it at most
+#define SK_HIGH_PAST 64           // it runs at a point this far beyond the ledge's edge
+#define SK_HIGH_OFF 160           // the walk ended further than this from the take-off (|x| + |y|): given up
+
+int skHighT[SK_MAXHI];            // take-off -> the tic a seeker last set off for its gap (0 never)
+
+function int sk_high_n (void) { return skMap[skM * SK_MF + SK_M_HIGHS]; }
+function int sk_hw (int i, int k) { return skHigh[(skMap[skM * SK_MF + SK_M_HIGH0] + i) * 4 + k]; }
+function int sk_hx (int i, int k) { return ((sk_hw(i, k) >> 16) & 0xFFFF) + skX0; }   // k 0 the take-off, 1 the ledge's edge
+function int sk_hy (int i, int k) { return (sk_hw(i, k) & 0xFFFF) + skY0; }
+function int sk_hz (int i) { return ((sk_hw(i, 2) >> 16) & 0xFFFF) - 32768; }
+function int sk_hrise (int i) { return (sk_hw(i, 2) >> 4) & 0xFFF; }
+function int sk_hgap (int i) { return (sk_hw(i, 3) >> 16) & 255; }
+
+function void sk_high_reset (void)
+{
+	for (int i = 0; i < SK_MAXHI; i++) skHighT[i] = 0;
+}
+
+// The class's bit in a take-off's classes (tools/seek-build.py), 0: no way up.
+function int sk_high_class (int p)
+{
+	int c = PlayerClass(p) - SK_SEEKER_CLASS;
+	if (c == 1) return 8;                                                  // the Scouter: its jetpack
+	if (c == 2) if (ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_WALL_CLIMB)) return 1;
+	if (c == 3) if (ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_CHARGE_JUMP)) return 2;
+	if (c == 5) if (ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_DOUBLE_JUMP)) return 4;
+	return 0;
+}
+
+function void sk_high_end (int p, int t, str why)
+{
+	int i = skAb[AB_HI][p];
+	if (skLog) Log(s:"SKHIGHEND ", d:t, s:" p", d:p, s:" ", s:why, s:" gap ", d:sk_hgap(i), s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16,
+		s:" ", d:GetActorZ(0) >> 16, s:" after ", d:t - skAb[AB_HT0][p]);
+	skAb[AB_HP][p] = 0;
+	skAb[AB_HN][p] = t + SK_HIGH_EVERY;
+	skAb[AB_VM][p] = 0;
+	skPause[p] = 0;
+}
+
+// Searching: a take-off to set off for (its spot walked to). 1 when it has.
+function int sk_high_pick (int p, int t)
+{
+	if (t < skAb[AB_HN][p]) return 0;
+	skAb[AB_HN][p] = t + SK_HIGH_EVERY;
+	int cl = sk_high_class(p), n = sk_high_n();
+	if (!cl || !n) return 0;
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16;
+	int best = -1, bd = SK_HIGH_NEAR + 1;
+	for (int i = 0; i < n; i++)
+	{
+		if (!(sk_hw(i, 2) & cl)) continue;
+		if (skHighT[i]) if (t - skHighT[i] < SK_HIGH_STALE) continue;
+		int d = sk_abs(sk_hx(i, 0) - x) + sk_abs(sk_hy(i, 0) - y);
+		if (d >= bd) continue;
+		if (!sk_area_open(sk_parea(sk_spl(sk_hw(i, 3) & 0xFFFF)))) continue;    // behind a gate shut this round
+		best = i; bd = d;
+	}
+	if (best < 0) return 0;
+	if (!sk_go(p, sk_hw(best, 3) & 0xFFFF)) return 0;
+	int g = sk_hgap(best);
+	for (int k = 0; k < n; k++) if (sk_hgap(k) == g) skHighT[k] = t;        // its gap is this seeker's now
+	skAb[AB_HI][p] = best; skAb[AB_HP][p] = 1; skAb[AB_HT][p] = t; skAb[AB_HT0][p] = t;
+	skTgt[p] = -1;
+	if (skLog) Log(s:"SKHIGH ", d:t, s:" p", d:p, s:" gap ", d:g, s:" take-off ", d:sk_hx(best, 0), s:" ", d:sk_hy(best, 0), s:" ", d:sk_hz(best),
+		s:" up to ", d:sk_hx(best, 1), s:" ", d:sk_hy(best, 1), s:" ", d:sk_hz(best) + sk_hrise(best), s:" from ", d:bd);
+	return 1;
+}
+
+// A tic of the search: 1 while the high-place search steers (its keys in skAb[AB_KEYS][p]).
+function int sk_high (int p, int t)
+{
+	skAb[AB_KEYS][p] = 0;
+	int ph = skAb[AB_HP][p];
+	if (!ph)
+	{
+		if (skAb[AB_DS][p] || sk_jet_on(p)) return 0;        // still up somewhere, or flying: not now
+		if (!sk_high_pick(p, t)) return 0;
+		ph = 1;
+	}
+	int i = skAb[AB_HI][p], since = t - skAb[AB_HT][p];
+	// aimed SK_HIGH_PAST beyond the edge (the edge is one lattice step past the take-off): run at a point 16 past the
+	// take-off and it stands at the face 16 short of it, which the way up takes for no face (noface, 2026-12-11)
+	int fx = sk_hx(i, 0), fy = sk_hy(i, 0);
+	int tx = sk_hx(i, 1), ty = sk_hy(i, 1), tz = sk_hz(i) + sk_hrise(i);
+	int el = sk_max(1, sk_abs(tx - fx) + sk_abs(ty - fy));
+	tx += (tx - fx) * SK_HIGH_PAST / el; ty += (ty - fy) * SK_HIGH_PAST / el;
+	if (t - skAb[AB_HT0][p] > SK_HIGH_TICS) { sk_stop(p); sk_high_end(p, t, "time"); return 0; }
+	if (ph == 1)                                       // walking to the spot below
+	{
+		sk_view(p, skMoveAng[p], 0, SK_TURN_LOOK, SK_PITCH_MAX);
+		if (skWalkEnd[p] == 3) { skWalkEnd[p] = 0; sk_high_end(p, t, "noway"); return 0; }
+		if (skWalk[p] && !skWalkEnd[p] && since < SK_HIGH_WALK) return 1;
+		skWalkEnd[p] = 0;
+		sk_stop(p);
+		if (sk_abs((GetActorX(0) >> 16) - fx) + sk_abs((GetActorY(0) >> 16) - fy) > SK_HIGH_OFF) { sk_high_end(p, t, "far"); return 0; }
+		int c = PlayerClass(p) - SK_SEEKER_CLASS;
+		skAb[AB_HP][p] = 2; skAb[AB_HT][p] = t;
+		if (c == 1)
+		{
+			if (!sk_jet_begin(p, t, tx, ty, tz)) { sk_high_end(p, t, "nojet"); return 0; }
+			return 1;
+		}
+		int kind = 1;
+		if (c == 3) kind = 2;
+		if (c == 5) kind = 3;
+		skAb[AB_VM][p] = 1; skAb[AB_VK][p] = kind; skAb[AB_VT][p] = t; skAb[AB_VT0][p] = t;
+		skAb[AB_VX][p] = tx; skAb[AB_VY][p] = ty; skAb[AB_VZ][p] = tz; skAb[AB_VZ0][p] = GetActorFloorZ(0) >> 16;
+		skAb[AB_VLV][p] = sk_vm_level(tz - (GetActorZ(0) >> 16));
+		sk_vm_from(p);
+		if (skLog) Log(s:"SKVM ", d:t, s:" p", d:p, s:" kind ", d:kind, s:" from ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16,
+			s:" to ", d:tx, s:" ", d:ty, s:" ", d:tz, s:" rise ", d:tz - (GetActorZ(0) >> 16), s:" high");
+		return 1;
+	}
+	if (ph == 2)                                       // going up its class's way
+	{
+		if (sk_jet_on(p)) return 1;                    // the jetpack steers (seek-role.acs sk_role_keys)
+		if (skAb[AB_VM][p])
+		{
+			sk_view(p, VectorAngle((tx << 16) - GetActorX(0), (ty << 16) - GetActorY(0)), 0, SK_TURN_LOOK, SK_PITCH_MAX);
+			sk_vm_chase(p, t, 0);
+			if (skAb[AB_VM][p]) return 1;
+			// the way up has just ended: judged at once, before the run's way carries it off a narrow ledge (a Terminator
+			// reached DEATHROW's 32-wide ledge at 150 and slid off it in the next 26 tics, 2026-12-11)
+		}
+		// the move is over: up there, or not
+		else if (GetActorZ(0) - GetActorFloorZ(0) > 2.0) return 1;
+		if ((GetActorFloorZ(0) >> 16) < tz - 24) { sk_high_end(p, t, "notup"); return 0; }
+		skAb[AB_HP][p] = 3; skAb[AB_HT][p] = t;
+		if (skLog) Log(s:"SKHIGHUP ", d:t, s:" p", d:p, s:" gap ", d:sk_hgap(i), s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16,
+			s:" ", d:GetActorZ(0) >> 16, s:" after ", d:t - skAb[AB_HT0][p]);
+		return 1;
+	}
+	// up there: a look round, a turn and a half, a little down; then the way down (sk_vm_down) takes it off
+	sk_stop(p);
+	sk_view(p, VectorAngle((tx << 16) - GetActorX(0), (ty << 16) - GetActorY(0)) + since * 0.0143, -0.03, SK_TURN_LOOK, SK_PITCH_MAX);
+	if (since < SK_HIGH_LOOK) return 1;
+	sk_high_end(p, t, "looked");
+	sk_high_down(p, t, 0);
+	return 0;
+}
+
+// The way down off a high place (sk_vm_down), set when its look ends, or when a hider it saw up there cuts the look
+// short (sk_fight_begin): cut short, it had none, and a Scouter that saw him from gap 24's sill stood on it to the
+// end of the round, 122 s (cbg16-1 2026-12-12). With top set it is on its way up (a jetpack's flight goes on to the
+// high place after the look ends): measured against the high place and aimed from it, not from where it is.
+function void sk_high_down (int p, int t, int top)
+{
+	int i = skAb[AB_HI][p], fx = sk_hx(i, 0), fy = sk_hy(i, 0);
+	// Every place here is one the walk data does not reach (a coverage gap of class moves only): the way down starts at
+	// once, toward the take-off, for every class. It came from sk_vm_from, which the Scouter's jetpack never ran, and
+	// waited for the walk data to say it was off it (re2-deathrow-cf-2 2026-12-11: a Scouter on gap 24's sill 84 s).
+	// aimed SK_DOWN_PAST beyond the take-off, which lies under the lip: walked at, it was reached on the sill (cb1-2)
+	int hx = GetActorX(0) >> 16, hy = GetActorY(0) >> 16;
+	if (top) { hx = sk_hx(i, 1); hy = sk_hy(i, 1); }
+	int hl = sk_max(1, sk_abs(fx - hx) + sk_abs(fy - hy));
+	// slid off during the look and already at the take-off's level or below: no way down to walk (it walked one
+	// 106 tics on the yard floor, timed out twice and went on: cbB-1 gap 13, cbg25-1 gap 14, 2026-12-12)
+	if (!top) if ((GetActorFloorZ(0) >> 16) <= sk_hz(i) + 24)
+	{
+		if (skLog) Log(s:"SKDOWN0 ", d:t, s:" p", d:p, s:" at ", d:hx, s:" ", d:hy, s:" ", d:GetActorZ(0) >> 16, s:" already down");
+		return;
+	}
+	skAb[AB_DX][p] = fx + (fx - hx) * SK_DOWN_PAST / hl; skAb[AB_DY][p] = fy + (fy - hy) * SK_DOWN_PAST / hl;
+	skAb[AB_DS][p] = 3; skAb[AB_DT][p] = t; skAb[AB_VZ0][p] = GetActorFloorZ(0) >> 16;
+	if (top) skAb[AB_VZ0][p] = sk_hz(i) + sk_hrise(i);
+	if (skLog) Log(s:"SKDOWN0 ", d:t, s:" p", d:p, s:" at ", d:hx, s:" ", d:hy, s:" ", d:GetActorZ(0) >> 16,
+		s:" to ", d:skAb[AB_DX][p], s:" ", d:skAb[AB_DY][p], s:" high ", d:skAb[AB_VZ0][p]);
+}

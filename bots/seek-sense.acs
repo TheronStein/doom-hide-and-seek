@@ -1,0 +1,501 @@
+// bots/seek-sense.acs
+// System: chaoscore-hns
+// Seeker bots (work in progress), the senses: who a seeker notices (a sight check inside its view cone and range, a reaction delay, a small chance for a vanished hider), what it hears (taunts, shots), and how it keeps the hider it is after in sight (included by bots/SEEKER.acs).
+//
+// A seeker knows of a hider only what it has seen or heard, and what the other seeker bots saw. A hider's position is
+// read to ask the engine whether the seeker sees him in this tic (CheckSight, p_acs.cpp); it is kept (skSaw*) only in
+// a tic the answer is yes, and everything a seeker does about a hider it cannot see goes by that last seen place and
+// speed. A sound gives the place it came from, once, and the seeker walks to a guess near it.
+//
+// A sighting by any seeker bot goes to skKnow. Every seeker bot not
+// already after somebody turns on him a moment later (sk_join). For hns_bot_track seconds after the last sighting by
+// any of them his real position is read (sk_know_live): they follow him round corners, up and down. Not while he is
+// vanished or disguised, nor once he is further than SK_SIGHT_CHASE from every seeker bot. After that each keeps the
+// place it last knew and looks round it (sk_chase_end). A hider no seeker bot has seen is known to none.
+
+#define SK_SIGHT 2200             // a seeker notices nobody further off than this (map units)
+#define SK_SIGHT_CHASE 2600       // the hider it is after is kept in sight this far
+#define SK_TRACK_CONE 0.25        // ... and this far off the middle of its view (90 degrees each side)
+#define SK_TOUCH 44               // a hider this near is felt, seen or not, whichever way the seeker looks
+#define SK_NOTICE_BASE 5          // tics in plain view before a hider right in front is noticed ...
+#define SK_NOTICE_FAR 12          // ... and this many more for every 1000 units he is away
+#define SK_VAN_STILL 700          // a vanished hider who stands still (alpha 0.15) can be noticed within this
+#define SK_VAN_MOVING 1000        // one who runs or fires (alpha 0.25) within this
+#define SK_VAN_CHANCE 25          // chance in 100 a second to notice a still vanished hider right in front and close
+#define SK_VAN_MOVE_MUL 4         // times that when he runs
+#define SK_VAN_STARE 70           // every this many tics he stays in view add the chance once more (to three times)
+#define SK_VAN_KEEP_STILL 450     // a vanished hider it is after stays in sight within this while he stands still
+#define SK_VAN_KEEP_MOVING 900    // and within this while he runs
+#define SK_HEAR_TAUNT 1400        // a taunt is heard this far
+#define SK_HEAR_SHOT 1100         // a shot (a held fire key), this far
+#define SK_HEAR_SURE 35           // chance in 100 that a sound at the edge of hearing is acted on (100 right beside)
+#define SK_GUESS_TICS 12          // it reckons where a hider it lost has got to for this many tics, no longer
+#define SK_REPLAN 15              // tics between two looks at where the hider it is after is (for the walk)
+#define SK_REACH_RING 2           // no way to the spot nearest him: the spots this many 256-unit squares round him ...
+#define SK_REACH_TRIES 8          // ... are tried for a way, nearest first, at most this many
+#define SK_LOST_TICS (35 * 6)     // out of sight this long (or once it stands where it saw him last): he is lost
+#define SK_SND 8
+#define SK_HUNT_DIRECT 2          // the nearest this many after a hider the team knows of go at him; the rest cut him off
+#define SK_HUNT_MOVED 600        // a seeker cutting him off picks its door again once he is this far from where it was picked
+#define SK_HUNT_HOLD 105          // ... but not within this many tics of its last pick ...
+#define SK_HUNT_FAR 1200          // ... unless he is this far from there
+
+int skBots[SK_MAXP], skBotN;      // the seeker bots in the game (once a second)
+int skSeekers[SK_MAXP], skSeekerN;        // every seeker, bots and people
+int skHid[SK_MAXP], skHidN;       // the hiders alive
+int skWasHid[SK_MAXP];            // 1: was in skHid a second ago
+int skAw[SK_MAXP][SK_MAXP];       // [seeker][hider] how near the seeker is to noticing him: 1000 = noticed
+int skInView[SK_MAXP][SK_MAXP];   // tics a vanished hider has been in its view
+int skNoticeWho[SK_MAXP];         // the hider it has noticed and not yet reacted to (+ 0x100: heard of from the team), -1 none
+int skNoticeAt[SK_MAXP];
+int skAlertUntil[SK_MAXP];        // it has just lost somebody: it reacts faster until then
+int skFoe[SK_MAXP];               // the hider it is after, -1 none
+int skFoeT[SK_MAXP];              // since when
+// ACS gives a library 128 map variables, so what belongs together is one table with a field number first
+#define SK_SAW_T 0
+#define SK_SAW_X 1
+#define SK_SAW_Y 2
+#define SK_SAW_Z 3
+#define SK_SAW_VX 4
+#define SK_SAW_VY 5
+#define SK_SAW_K 6
+int skSaw[7][SK_MAXP];            // per seeker: the last tic it saw him, where (fixed point) and how fast he went; K: the
+                                  // last tic it knew where he was (its own sight, or the team's while sk_know_live)
+#define KN_T 0
+#define KN_X 1
+#define KN_Y 2
+#define KN_Z 3
+#define KN_TR 4
+#define KN_OK 5
+#define KN_RT 6
+int skKnow[7][SK_MAXP];           // per hider: the last tic a seeker bot saw him (0 never), where he was known last (map
+                                  // units), sk_know_live's answer (OK) for the tic TR, the last ping a Scouter bot's
+                                  // radar showed him (RT, seek-role.acs sk_radar)
+int skRePlan[SK_MAXP];
+int skQAng, skQOff, skQDist, skQPitch;     // answers of sk_sees and sk_foe_dir
+
+int skSndN;                       // sounds so far; sound n is in slot n % SK_SND
+#define SK_SND_T 0
+#define SK_SND_X 1
+#define SK_SND_Y 2
+#define SK_SND_Z 3
+#define SK_SND_WHO 4
+#define SK_SND_KIND 5
+int skSnd[6][SK_SND];             // per sound: its tic, its place (map units), who made it, its kind (1 taunt, 2 a hider's shot, 3 a seeker's)
+int skHeardN[SK_MAXP];            // the sounds before this one are done with
+int skHearE[SK_MAXP];             // the sound it is about to act on, -1 none
+int skHearAt[SK_MAXP];
+int skPool[SK_MAXP], skPoolT[SK_MAXP];    // a hider's vanish pool a tic ago (a taunt fills it)
+int skShotT[SK_MAXP];
+
+// The players of both teams, once a second. A hider who was alive and is not any more is logged for the tests
+// (the last one's death ends the round in the same tic, so the round is not asked for).
+function void sk_lists (int t)
+{
+	skBotN = 0; skSeekerN = 0; skHidN = 0;
+	for (int q = 0; q < SK_MAXP; q++)
+	{
+		int hider = 0;
+		if (PlayerInGame(q) && !PlayerIsSpectator(q))
+		{
+			int team = GetPlayerInfo(q, PLAYERINFO_TEAM);
+			if (team == SK_TEAM_SEEKERS)
+			{
+				skSeekers[skSeekerN++] = q;
+				if (PlayerIsBot(q)) skBots[skBotN++] = q;
+			}
+			else if (team == SK_TEAM_HIDERS && GetActorProperty(SK_BASE_TID + q, APROP_Health) > 0)
+			{
+				skHid[skHidN++] = q;
+				hider = 1;
+			}
+		}
+		if (skWasHid[q] && !hider && skLog) Log(s:"SKDEAD ", d:t, s:" p", d:q, s:" after ", d:(t - skRoundT0) / 35, s:" s");
+		skWasHid[q] = hider;
+	}
+}
+
+function void sk_sound (int kind, int who, int t)
+{
+	int i = skSndN % SK_SND;
+	skSnd[SK_SND_T][i] = t; skSnd[SK_SND_WHO][i] = who; skSnd[SK_SND_KIND][i] = kind;
+	skSnd[SK_SND_X][i] = GetActorX(SK_BASE_TID + who) >> 16;
+	skSnd[SK_SND_Y][i] = GetActorY(SK_BASE_TID + who) >> 16;
+	skSnd[SK_SND_Z][i] = GetActorZ(SK_BASE_TID + who) >> 16;
+	skSndN++;
+}
+
+// The sounds of this tic (from SK_Loop). A hider's taunt: the game gives no sign of one but the vanish pool it
+// fills half a second later (src/acs/TAUNT.acs), so a taunt with the pool full is not heard. A shot: anybody's
+// fire key, once a second while it is held; a seeker's shots draw the other seekers to the fight.
+function void sk_sounds (int t)
+{
+	int i, q, tid;
+	for (i = 0; i < skHidN; i++)
+	{
+		q = skHid[i]; tid = SK_BASE_TID + q;
+		int pool = CheckActorInventory(tid, "Vanishing") + CheckActorInventory(tid, "medVanishingPool") + CheckActorInventory(tid, "lowVanishingPool");
+		if (pool >= skPool[q] + 4 && skPoolT[q] == t - 1) sk_sound(1, q, t);
+		skPool[q] = pool; skPoolT[q] = t;
+		if ((GetPlayerInput(q, INPUT_BUTTONS) & (BT_ATTACK | BT_ALTATTACK)) && t - skShotT[q] > 35) { skShotT[q] = t; sk_sound(2, q, t); }
+	}
+	for (i = 0; i < skSeekerN; i++)
+	{
+		q = skSeekers[i];
+		if ((GetPlayerInput(q, INPUT_BUTTONS) & BT_ATTACK) && t - skShotT[q] > 35) { skShotT[q] = t; sk_sound(3, q, t); }
+	}
+}
+
+// Does the bot (the activator) see hider h: within range, within `cone` of the middle of its view (or near enough
+// to touch) and with a clear line of sight? His distance + 1, or 0. skQAng: the way to him; skQOff: how far off
+// the middle of the view that is.
+function int sk_sees (int p, int h, int range, int cone)
+{
+	int tid = SK_BASE_TID + h;
+	int dx = GetActorX(tid) - GetActorX(0), dy = GetActorY(tid) - GetActorY(0);
+	if (sk_abs(dx) > (range << 16) || sk_abs(dy) > (range << 16)) return 0;
+	int dist = VectorLength(dx, dy) >> 16;
+	if (dist > range) return 0;
+	skQAng = VectorAngle(dx, dy);
+	skQOff = sk_abs(sk_adiff(skQAng, skViewAng[p]));
+	if (dist < SK_TOUCH && sk_abs(GetActorZ(tid) - GetActorZ(0)) < 64.0) skQOff = 0;
+	else if (skQOff > cone) return 0;
+	if (!CheckSight(0, tid, 0)) return 0;
+	return dist + 1;
+}
+
+// Remembers where the hider is and how fast he goes. Only ever called in a tic the seeker sees him.
+function void sk_saw (int p, int h, int t)
+{
+	int tid = SK_BASE_TID + h;
+	skSaw[SK_SAW_T][p] = t;
+	skSaw[SK_SAW_X][p] = GetActorX(tid); skSaw[SK_SAW_Y][p] = GetActorY(tid); skSaw[SK_SAW_Z][p] = GetActorZ(tid);
+	skSaw[SK_SAW_VX][p] = GetActorVelX(tid); skSaw[SK_SAW_VY][p] = GetActorVelY(tid);
+	skSaw[SK_SAW_K][p] = t;
+	if (skLog) if (t - skKnow[KN_T][h] > 35) Log(s:"SKSIGHT ", d:t, s:" p", d:p, s:" sees p", d:h, s:" at ", d:skSaw[SK_SAW_X][p] >> 16, s:" ", d:skSaw[SK_SAW_Y][p] >> 16, s:" ", d:skSaw[SK_SAW_Z][p] >> 16,
+		s:" unseen ", d:(t - skKnow[KN_T][h]) * (skKnow[KN_T][h] > 0));
+	skKnow[KN_T][h] = t;
+	skKnow[KN_X][h] = skSaw[SK_SAW_X][p] >> 16; skKnow[KN_Y][h] = skSaw[SK_SAW_Y][p] >> 16; skKnow[KN_Z][h] = skSaw[SK_SAW_Z][p] >> 16;
+}
+
+function void sk_know_reset (void)
+{
+	for (int h = 0; h < SK_MAXP; h++) { skKnow[KN_T][h] = 0; skKnow[KN_TR][h] = 0; skKnow[KN_OK][h] = 0; skKnow[KN_RT][h] = 0; }
+}
+
+// Does the team still know where hider h is in this tic: a seeker bot saw him at most hns_bot_track seconds ago, he
+// is alive, not vanished or disguised (unless a Scouter bot's radar showed him at its last ping: the radar shows every
+// hider in range, vanished or not), and within SK_SIGHT_CHASE of a seeker bot. Then skKnow holds where he is now.
+// Answered once a tic per hider; the end of it is logged (SKTRACKEND).
+function int sk_know_live (int h, int t)
+{
+	if (skKnow[KN_TR][h] == t) return skKnow[KN_OK][h];
+	int was = skKnow[KN_OK][h], ok = 0, tid = SK_BASE_TID + h;
+	skKnow[KN_TR][h] = t;
+	if (skKnow[KN_T][h] > 0)
+		if (t - skKnow[KN_T][h] <= GetCVar("hns_bot_track") * 35)
+			if (GetActorProperty(tid, APROP_Health) > 0)
+				if (sk_radar_shows(h, t) || (GetActorProperty(tid, APROP_Alpha) >= 0.9 && !CheckActorInventory(tid, "IllusionistFirstActive")))
+					{
+						int x = GetActorX(tid) >> 16, y = GetActorY(tid) >> 16;
+						for (int k = 0; k < skBotN; k++)
+						{
+							int q = SK_BASE_TID + skBots[k];
+							if (sk_abs((GetActorX(q) >> 16) - x) + sk_abs((GetActorY(q) >> 16) - y) <= SK_SIGHT_CHASE) { ok = 1; break; }
+						}
+						if (ok) { skKnow[KN_X][h] = x; skKnow[KN_Y][h] = y; skKnow[KN_Z][h] = GetActorZ(tid) >> 16; }
+					}
+	skKnow[KN_OK][h] = ok;
+	if (skLog) if (was) if (!ok) Log(s:"SKTRACKEND ", d:t, s:" p", d:h, s:" last seen ", d:(t - skKnow[KN_T][h]) / 35, s:" s ago, known at ",
+		d:skKnow[KN_X][h], s:" ", d:skKnow[KN_Y][h], s:" ", d:skKnow[KN_Z][h], s:" alpha ", f:GetActorProperty(tid, APROP_Alpha));
+	return ok;
+}
+
+// A Scouter bot's radar showed hider h in range at this ping: a sighting for the team as by eye, his real place, vanished
+// even if he is vanished or disguised.
+function void sk_radar_sight (int p, int h, int t)
+{
+	int tid = SK_BASE_TID + h;
+	if (skLog) Log(s:"SKSIGHT ", d:t, s:" p", d:p, s:" radar p", d:h, s:" at ", d:GetActorX(tid) >> 16, s:" ", d:GetActorY(tid) >> 16, s:" ", d:GetActorZ(tid) >> 16,
+		s:" unseen ", d:(t - skKnow[KN_T][h]) * (skKnow[KN_T][h] > 0), s:" alpha ", f:GetActorProperty(tid, APROP_Alpha));
+	skKnow[KN_T][h] = t; skKnow[KN_RT][h] = t;
+	skKnow[KN_X][h] = GetActorX(tid) >> 16; skKnow[KN_Y][h] = GetActorY(tid) >> 16; skKnow[KN_Z][h] = GetActorZ(tid) >> 16;
+}
+
+// While the team knows where hider h is, seeker p knows it too (skSaw without its own sighting tic). 1 when it does.
+function int sk_team_track (int p, int h, int t)
+{
+	if (!sk_know_live(h, t)) return 0;
+	int tid = SK_BASE_TID + h;
+	skSaw[SK_SAW_X][p] = GetActorX(tid); skSaw[SK_SAW_Y][p] = GetActorY(tid); skSaw[SK_SAW_Z][p] = GetActorZ(tid);
+	skSaw[SK_SAW_VX][p] = GetActorVelX(tid); skSaw[SK_SAW_VY][p] = GetActorVelY(tid);
+	skSaw[SK_SAW_K][p] = t;
+	return 1;
+}
+
+// A seeker bot after nobody hears of a hider another one saw at most hns_bot_track seconds ago: it turns on him after
+// a moment, as a person takes in a call and turns (sk_engage with the flag 0x100: it did not see him itself). Not a
+// seeker already cutting him off or camping a door for him (seek-role.acs RO_HUNT).
+function int sk_join (int p, int t)
+{
+	int win = GetCVar("hns_bot_track") * 35;
+	for (int i = 0; i < skHidN; i++)
+	{
+		int h = skHid[i];
+		if (skKnow[KN_T][h] <= 0 || t - skKnow[KN_T][h] > win) continue;
+		if (GetActorProperty(SK_BASE_TID + h, APROP_Health) <= 0) continue;   // the list is a second old
+		if (sk_hunt_busy(p, h)) continue;
+		sk_know_live(h, t);
+		skNoticeWho[p] = h | 0x100;
+		skNoticeAt[p] = t + Random(10, 30);
+		sk_hunt_mark(p, h);
+		skSaw[SK_SAW_X][p] = skKnow[KN_X][h] << 16; skSaw[SK_SAW_Y][p] = skKnow[KN_Y][h] << 16; skSaw[SK_SAW_Z][p] = skKnow[KN_Z][h] << 16;
+		skSaw[SK_SAW_VX][p] = 0; skSaw[SK_SAW_VY][p] = 0;
+		skSaw[SK_SAW_K][p] = t;
+		if (skLog) Log(s:"SKJOIN ", d:t, s:" p", d:p, s:" hears of p", d:h, s:" seen ", d:t - skKnow[KN_T][h], s:" tics ago at ", d:skKnow[KN_X][h], s:" ", d:skKnow[KN_Y][h], s:" ", d:skKnow[KN_Z][h],
+			s:" from ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" mode ", d:skMode[p]);
+		return 1;
+	}
+	return 0;
+}
+
+function void sk_notice (int p, int h, int t, int dist, int alpha)
+{
+	int react = GetCVar("hns_bot_react") * Random(60, 140) / 100;
+	if (t < skAlertUntil[p]) react /= 2;
+	skNoticeWho[p] = h;
+	skNoticeAt[p] = t + react;
+	skAw[p][h] = 0; skInView[p][h] = 0;
+	sk_saw(p, h, t);
+	if (skLog) Log(s:"SKNOTICE ", d:t, s:" p", d:p, s:" sees p", d:h, s:" at ", d:dist, s:" alpha ", f:alpha, s:" reacts in ", d:react,
+		s:" round ", d:(t - skRoundT0) / 35, s:" s");
+}
+
+// The seeker turns on the hider it noticed.
+function void sk_engage (int p, int t)
+{
+	int h = skNoticeWho[p] & 0xFF, joined = skNoticeWho[p] >> 8;
+	skNoticeWho[p] = -1;
+	if (!PlayerInGame(h) || GetActorProperty(SK_BASE_TID + h, APROP_Health) <= 0) return;
+	skFoe[p] = h; skFoeT[p] = t;
+	skMode[p] = SK_MODE_CHASE;
+	skTgt[p] = -1;
+	skPause[p] = 0;
+	skRePlan[p] = 0;
+	skHearE[p] = -1;
+	sk_fight_begin(p, t);
+	if (!joined) sk_call(p, skSaw[SK_SAW_X][p] >> 16, skSaw[SK_SAW_Y][p] >> 16, skSaw[SK_SAW_Z][p] >> 16, t);       // "one here" to the team (seek-role.acs)
+	if (skLog) Log(s:"SKREACT ", d:t, s:" p", d:p, s:" after p", d:h, s:" joined ", d:joined);
+	if (sk_tact_engage(p, t, h)) skFoe[p] = -1;          // a Tactician camps his way out instead (seek-role.acs)
+}
+
+// One tic of looking out for hiders while it searches (every hider every second tic). A hider in plain view is
+// noticed after a time that grows with his distance and toward the edge of the view. A vanished one is noticed
+// by chance: none beyond SK_VAN_STILL / SK_VAN_MOVING, more the nearer he is, the more he moves and the longer
+// he stays in view. An Illusionist disguised as a seeker is taken for a seeker.
+function void sk_sense (int p, int t)
+{
+	if (skNoticeWho[p] >= 0)
+	{
+		if (t >= skNoticeAt[p]) sk_engage(p, t);
+		return;
+	}
+	if (sk_join(p, t)) return;
+	for (int i = 0; i < skHidN; i++)
+	{
+		if ((t + p + i) & 1) continue;
+		int h = skHid[i], tid = SK_BASE_TID + h;
+		if (GetActorProperty(tid, APROP_Health) <= 0) continue;
+		int d = sk_sees(p, h, SK_SIGHT, SK_VIEW_CONE);
+		if (!d || CheckActorInventory(tid, "IllusionistFirstActive"))
+		{
+			if (skAw[p][h] > 0) skAw[p][h] -= 40;
+			if (skInView[p][h] > 0) skInView[p][h] -= 2;
+			continue;
+		}
+		d--;
+		int centre = 100;                         // in 100: all of it in the middle half of the view, half at its edge
+		if (skQOff > SK_VIEW_CONE / 2) centre = 100 - 50 * (skQOff - SK_VIEW_CONE / 2) / (SK_VIEW_CONE / 2);
+		int alpha = GetActorProperty(tid, APROP_Alpha);
+		if (alpha >= 0.9) skAw[p][h] += 20 * centre / (SK_NOTICE_BASE + SK_NOTICE_FAR * d / 1000);
+		else
+		{
+			skInView[p][h] += 2;
+			int reach = SK_VAN_STILL;
+			if (alpha > 0.2) reach = SK_VAN_MOVING;
+			if (d < SK_TOUCH) skAw[p][h] = 1000;
+			else if (d < reach)
+			{
+				int close = 100 - 100 * d / reach;
+				int chance = SK_VAN_CHANCE * close * close / 100;             // in 10000 a second
+				if (alpha > 0.2) chance *= SK_VAN_MOVE_MUL;
+				int stare = 100 + 100 * skInView[p][h] / SK_VAN_STARE;
+				if (stare > 300) stare = 300;
+				chance = chance * stare / 100 * centre / 100 * GetCVar("hns_bot_vanish") / 100;
+				if (Random(0, 174999) < chance) skAw[p][h] = 1000;           // 10000 * 35 / 2: this runs every second tic
+			}
+		}
+		if (skAw[p][h] >= 1000) { sk_notice(p, h, t, d, alpha); return; }
+	}
+}
+
+// One tic of hearing: a sound in reach, not the bot's own, is acted on after a moment, the surer the nearer it
+// was. The bot goes to look round a guess at where it came from (the further the sound, the worse the guess).
+function void sk_hear (int p, int t)
+{
+	int i;
+	if (skHearE[p] >= 0)
+	{
+		if (t < skHearAt[p]) return;
+		i = skHearE[p];
+		skHearE[p] = -1;
+		int dx = skSnd[SK_SND_X][i] - (GetActorX(0) >> 16), dy = skSnd[SK_SND_Y][i] - (GetActorY(0) >> 16);
+		int fuzz = 48 + (sk_abs(dx) + sk_abs(dy)) / 7;
+		sk_around_begin(p, t, skSnd[SK_SND_X][i] + Random(-fuzz, fuzz), skSnd[SK_SND_Y][i] + Random(-fuzz, fuzz), skSnd[SK_SND_Z][i], Random(6, 10), 2);
+		return;
+	}
+	while (skHeardN[p] < skSndN)
+	{
+		int n = skHeardN[p]++;
+		if (skSndN - n > SK_SND) continue;
+		i = n % SK_SND;
+		if (skSnd[SK_SND_WHO][i] == p || t - skSnd[SK_SND_T][i] > 20) continue;
+		int reach = SK_HEAR_SHOT;
+		if (skSnd[SK_SND_KIND][i] == 1) reach = SK_HEAR_TAUNT;
+		reach = reach * GetCVar("hns_bot_hear") / 100;
+		int ex = skSnd[SK_SND_X][i] - (GetActorX(0) >> 16), ey = skSnd[SK_SND_Y][i] - (GetActorY(0) >> 16), ez = skSnd[SK_SND_Z][i] - (GetActorZ(0) >> 16);
+		if (sk_abs(ex) >= reach || sk_abs(ey) >= reach) continue;
+		int d = (VectorLength(ex << 16, ey << 16) >> 16) + 2 * sk_abs(ez);
+		if (d >= reach) continue;
+		if (Random(0, 99) >= SK_HEAR_SURE + (100 - SK_HEAR_SURE) * (reach - d) / reach) continue;
+		// a fight it already looks into
+		if (skMode[p] == SK_MODE_AROUND && sk_abs(skSnd[SK_SND_X][i] - skAr[SK_AR_X][p]) + sk_abs(skSnd[SK_SND_Y][i] - skAr[SK_AR_Y][p]) < 500) continue;
+		skHearE[p] = i;
+		skHearAt[p] = t + Random(12, 35);
+		if (skLog) Log(s:"SKHEAR ", d:t, s:" p", d:p, s:" hears p", d:skSnd[SK_SND_WHO][i], s:" kind ", d:skSnd[SK_SND_KIND][i], s:" at ", d:d);
+		return;
+	}
+}
+
+// One tic of keeping the hider it is after in sight. His distance + 1 when it sees him now (and remembers where),
+// 0 when not, -1 when he is out of the game (dead, gone, a spectator). A vanished hider is kept in sight only
+// from near, nearer still when he does not move.
+function int sk_track (int p, int t)
+{
+	int h = skFoe[p], tid = SK_BASE_TID + h;
+	if (!PlayerInGame(h) || PlayerIsSpectator(h) || GetPlayerInfo(h, PLAYERINFO_TEAM) != SK_TEAM_HIDERS
+		|| GetActorProperty(tid, APROP_Health) <= 0) return -1;
+	int d = sk_sees(p, h, SK_SIGHT_CHASE, SK_TRACK_CONE);
+	if (!d) return 0;
+	int alpha = GetActorProperty(tid, APROP_Alpha);
+	if (alpha < 0.9)
+	{
+		int keep = SK_VAN_KEEP_STILL;
+		if (alpha > 0.2) keep = SK_VAN_KEEP_MOVING;
+		if (d - 1 > keep) return 0;
+	}
+	sk_saw(p, h, t);
+	return d;
+}
+
+// The way from the bot's eyes to where it saw the hider last, reckoned on along his seen speed for the tics
+// since (SK_GUESS_TICS at most) plus `lead`: skQAng, skQPitch, skQDist (fixed point).
+function void sk_foe_dir (int p, int t, int lead)
+{
+	int lost = t - skSaw[SK_SAW_T][p];
+	if (lost > SK_GUESS_TICS) lost = SK_GUESS_TICS;
+	lead += lost;
+	int dx = skSaw[SK_SAW_X][p] + skSaw[SK_SAW_VX][p] * lead - GetActorX(0), dy = skSaw[SK_SAW_Y][p] + skSaw[SK_SAW_VY][p] * lead - GetActorY(0);
+	int dz = skSaw[SK_SAW_Z][p] + 30.0 - GetActorZ(0) - GetActorViewHeight(0);
+	skQDist = VectorLength(dx, dy);
+	skQAng = VectorAngle(dx, dy);
+	skQPitch = -sk_adiff(VectorAngle(skQDist, dz), 0);
+}
+
+// The navigation cell the bot stands in: the walker's (NV_Call op 6), else the one under its body (op 11).
+function int sk_cell_here (int p)
+{
+	int c = nv(6, p, 0);
+	if (c < 0) c = ACS_NamedExecuteWithResult("NV_Call", 11, GetActorX(0) >> 16, GetActorY(0) >> 16, GetActorZ(0) >> 16);
+	return c;
+}
+
+// The spot nearest (x, y, z) (as sk_spot_at counts it) that a way leads to from cell `from` now (NV_Call op 10),
+// SK_REACH_RING grid squares of 256 round the point, at most SK_REACH_TRIES spots tried, nearest first. -1: none.
+function int sk_spot_reach (int from, int x, int y, int z)
+{
+	int gx = (x - skX0) >> 8, gy = (y - skY0) >> 8;
+	int after = -1;
+	for (int k = 0; k < SK_REACH_TRIES; k++)
+	{
+		int best = -1, bd = 0x7FFFFFFF;
+		for (int j = gy - SK_REACH_RING; j <= gy + SK_REACH_RING; j++)
+		{
+			if (j < 0 || j >= skGH) continue;
+			for (int i = gx - SK_REACH_RING; i <= gx + SK_REACH_RING; i++)
+			{
+				if (i < 0 || i >= skGW) continue;
+				int g = skG0 + i + j * skGW;
+				for (int q = skGrid[g]; q < skGrid[g + 1]; q++)
+				{
+					int d = sk_abs(sk_sx(q) - x) + sk_abs(sk_sy(q) - y) + 4 * sk_abs(sk_sz(q) - z);
+					if (d > after) if (d < bd) { bd = d; best = q; }
+				}
+			}
+		}
+		if (best < 0) return -1;
+		if (nv(10, from, skSpotCell[skS0 + best])) return best;
+		after = bd;
+	}
+	return -1;
+}
+
+// The walk after him: to the spot nearest where it sees him, looked up again every SK_REPLAN tics; once he is
+// out of sight, to where it saw him last and a few steps on the way he went.
+function void sk_pursue_walk (int p, int t, int seen)
+{
+	if (seen && t < skRePlan[p]) return;
+	if (!seen && skRePlan[p] < 0) return;                  // planned once since it lost him
+	int lead = 0;
+	if (!seen) lead = 10;
+	int x = (skSaw[SK_SAW_X][p] + skSaw[SK_SAW_VX][p] * lead) >> 16, y = (skSaw[SK_SAW_Y][p] + skSaw[SK_SAW_VY][p] * lead) >> 16;
+	int s = sk_spot_at(x, y, skSaw[SK_SAW_Z][p] >> 16);
+	if (seen) skRePlan[p] = t + SK_REPLAN; else skRePlan[p] = -1;
+	if (s < 0 || (skWalk[p] && s == skGoal[p])) return;
+	if (sk_abs(sk_sx(s) - (GetActorX(0) >> 16)) + sk_abs(sk_sy(s) - (GetActorY(0) >> 16)) < 40
+		&& sk_abs(sk_sz(s) - (GetActorZ(0) >> 16)) < 40) { sk_stop(p); return; }
+	// No way to the spot nearest him (a ledge or a room above the bot that its legs do not get it to now): the
+	// nearest spot round him that a way leads to, so it goes round toward him. Before, the walk was refused every
+	// replan and the seeker stood where it saw him.
+	int from = sk_cell_here(p);
+	if (from >= 0) if (!nv(10, from, skSpotCell[skS0 + s]))
+	{
+		int f = sk_spot_reach(from, x, y, skSaw[SK_SAW_Z][p] >> 16);
+		if (f < 0) return;
+		if (skWalk[p]) if (f == skGoal[p]) return;
+		if (skLog) Log(s:"SKREACH ", d:Timer(), s:" p", d:p, s:" spot ", d:f, s:" for ", d:s, s:" at ", d:sk_sx(f), s:" ", d:sk_sy(f), s:" ", d:sk_sz(f));
+		sk_go(p, f);
+		return;
+	}
+	sk_go(p, s);
+}
+
+// He is out of the game, or lost: back to the search (after a look round where he was last seen, when lost).
+function void sk_chase_end (int p, int t, int dead)
+{
+	int h = skFoe[p];
+	skFoe[p] = -1;
+	skWalkEnd[p] = 0;
+	if (dead)
+	{
+		if (skLog) Log(s:"SKDOWN ", d:t, s:" p", d:p, s:" was after p", d:h, s:" for ", d:(t - skFoeT[p]) / 35, s:" s");
+		sk_stop(p);
+		skMode[p] = SK_MODE_SEARCH;
+		skPause[p] = t + Random(25, 60);
+		skLookUntil[p] = 0;
+		return;
+	}
+	if (skLog) Log(s:"SKLOST ", d:t, s:" p", d:p, s:" lost p", d:h, s:" after ", d:(t - skFoeT[p]) / 35, s:" s");
+	skAlertUntil[p] = t + 35 * 15;
+	sk_around_begin(p, t, (skSaw[SK_SAW_X][p] + skSaw[SK_SAW_VX][p] * 20) >> 16, (skSaw[SK_SAW_Y][p] + skSaw[SK_SAW_VY][p] * 20) >> 16, skSaw[SK_SAW_Z][p] >> 16, Random(9, 14), 1);
+}

@@ -1,0 +1,727 @@
+// bots/seek-ability.acs
+// System: chaoscore-hns
+// Seeker bots (work in progress), class abilities: the simple ones a seeker bot uses in a chase, through the game's own ability key script (included by bots/SEEKER.acs; docs/bots-seekers.md lists the ones it does not use).
+//
+// Used: the Hunter's Dual Wield, the Berserker's Bloodlust, the Terminator's Karasawa shot and his Devastators, the
+// Scouter's tracker dart (its radar and jetpack, and the Tactician's mines, tripbombs and sentry: seek-role.acs).
+// An ability is started as the player's key starts it (HNS_ActivateAbility, src/acs/ABILITIES.acs), so cooldowns,
+// sounds and durations are the game's.
+
+#define SK_AB_EVERY 20            // tics between two looks at whether an ability is worth using
+
+// ---- the class's way up to a hider above it (sk_vm_chase): the passives of src/acs/PassiveTable.acs, worked by the
+// keys a player presses, so the bot does whatever the passive script does with them
+#define SK_PASSIVE_WALL_CLIMB 0x001     // PassiveTable.acs PASSIVE_* (the library is not imported)
+#define SK_PASSIVE_CHARGE_JUMP 0x004
+#define SK_PASSIVE_DOUBLE_JUMP 0x008
+#define SK_VM_RISE 40             // a hider this much higher than the seeker's feet is above it (a step is 24)
+#define SK_VM_NEAR 512            // ... and its way up is tried within this (flat); further off it walks nearer
+#define SK_VM_SEEN 105            // ... seen up there no longer ago than this
+#define SK_VM_WAIT 70             // with a walk route to him: tics it walks while he stays above and near before it climbs
+#define SK_VM_FACE 32             // the face of his ledge: a wall (or a floor this much above its feet) 32 ahead
+#define SK_VM_RUN 105             // the most tics it runs at the face
+#define SK_VM_AIR 175             // the most tics a climb or a leap lasts
+#define SK_VM_RETRY 200           // a way up that failed is not tried again within this of it (that life)
+#define SK_VM_TRIES 2             // tries at one place
+#define SK_BELOW_TICS 105         // below a hider it has no way up to this long, it holds a way out of his area instead
+#define SK_VM_DJUMP 90            // the double jump reaches about this high (JumpZ 8 then 11.25 near the top)
+#define SK_VM_PROBE_TID 9872      // the wall detector the passives use, stood for one test and removed
+#define AB_T 0                    // skAb fields: the last look at an ability
+#define AB_VM 1                   // the way up: 0 none, 1 run at the face, 2 in the air (climb, leap), 3 charge held
+#define AB_VK 2                   // its kind: 1 wall climb, 2 charge jump, 3 double jump
+#define AB_VT 3                   // since when (the phase)
+#define AB_VT0 4                  // since when (the move)
+#define AB_VX 5                   // the hider's place it goes up to (map units)
+#define AB_VY 6
+#define AB_VZ 7
+#define AB_VZ0 8                  // its floor when it began
+#define AB_VJ 9                   // its last jump press
+#define AB_VNX 10                 // a place it failed at (0, 0 none) and how often
+#define AB_VNY 11
+#define AB_VN 12
+#define AB_VUP 13                 // since when he has been above and near while it walked (0: not)
+#define AB_VLV 14                 // the charge it waits for
+#define AB_KEYS 15                // the keys sk_vm_chase answers
+#define AB_DX 16                  // the way down: where it stood on the walk data before it went up (map units)
+#define AB_DY 17
+#define AB_DS 18                  // 0 nothing to come down from, 1 it went up from (AB_DX, AB_DY), 2 walking down since AB_DT,
+                                  // 3 walking down off a high place (seek-high.acs) since AB_DT, from the floor AB_VZ0,
+                                  // 4 its one more try, away from the cell the walker takes it for
+#define AB_DT 19
+#define AB_WX 20                  // the search walk's headway check (sk_walk_stalled; kept here: one table for 128 map variables)
+#define AB_WY 21
+#define AB_WZ 22
+#define AB_WT 23                  // ... when it last looked (0: not yet in this walk)
+#define AB_HI 24                  // the high-place search (seek-high.acs): the take-off it is after (map's own number)
+#define AB_HP 25                  // ... its phase: 0 none, 1 walking to its spot, 2 going up, 3 looking round up there
+#define AB_HT 26                  // ... since when (the phase), and since when it set off (AB_HT0)
+#define AB_HT0 27
+#define AB_HN 28                  // ... no new one before this tic
+#define AB_BELOW 29               // since when it has stood below a hider it has no way up to (0: not)
+#define AB_OX 30                  // off the walk data (sk_off_tick): its place at the last look, to tell it still
+#define AB_OY 31
+#define AB_OFF 32                 // ... this round's tics on its feet off the data, and of them the tics it stood still
+#define AB_OFFS 33
+#define AB_OFFT 34                // ... since when it has stood off the data (0: on it)
+#define AB_OJ 35                  // ... its last jump while it steered itself off the data
+#define AB_OL 36                  // ... since when it has looked round there (0: not yet in this stop; -1: after a hider there)
+#define AB_FIRE 37                // this round's tics it held fire at a hider it saw (logged with SKOFFSUM)
+#define AB_OSP 38                 // sk_off_back's walk spot + 1 (0: none yet), looked up again every SK_OFF_RESPOT tics
+#define SK_OFF_RESPOT 4
+#define AB_RCH 39                 // the Terminator: the tic it began to stand to recharge its rifle (0: not standing; sk_term_recharge)
+#define AB_RCF 40                 // ... the tic it began to stand to recharge in a fight (0: not; sk_term_fight)
+#define AB_RCB 41                 // ... where a stand ended on its time without a recharge step (sk_term_spot; 0: none)
+#define AB_FIELDS 42
+#define SK_STALL_TICS (35 * 15)   // a search walk with less than SK_STALL_MOVE of headway in this long is given up
+#define SK_STALL_MOVE 96
+#define SK_DOWN_EVERY 35          // tics between two asks whether it stands off the walk data (NV_Call 11)
+#define SK_DOWN_TICS 105          // the most tics it walks toward where it went up from
+#define SK_DOWN_PAST 48           // off a high place it aims this far past the take-off (beyond the lip)
+#define SK_DOWN_AWAY 96           // ... and its one more try this far straight away from the walker's cell
+
+str skAbClass[6] = { "Hunter", "Scouter", "Berserker", "Terminator", "Polymorphist", "Tactician" };
+int skAb[AB_FIELDS][SK_MAXP];     // per seeker (one table: a library has 128 map variables)
+str skAbWeapon;                   // answers of sk_ability_weapon
+int skAbSpeed, skAbRange, skAbStand;
+
+function int sk_ability_ready (int c, int slot)
+{
+	// the game's own test (src/acs/ABILITIES.acs onCoolDown): the cooldown item is full
+	str cool = StrParam(s:skAbClass[c], s:"FirstCooldown");
+	if (slot == 2) cool = StrParam(s:skAbClass[c], s:"SecondCooldown");
+	return CheckInventory(cool) >= GetAmmoCapacity(cool);
+}
+
+// A weapon an ability has put into the bot's hands for a while (the Terminator's Devastators): 1 and its numbers.
+function int sk_ability_weapon (int p, int c)
+{
+	if (c != 3 || !CheckInventory("TerminatorDevastators")) return 0;
+	skAbWeapon = "TerminatorDevastators";
+	skAbSpeed = 18; skAbRange = 800; skAbStand = 260;
+	return 1;
+}
+
+// While the bot sees the hider it is after, at distance d (the activator is the bot).
+function void sk_ability_use (int p, int t, int c, int d)
+{
+	if (t - skAb[AB_T][p] < SK_AB_EVERY) return;
+	if (CheckInventory("ThrowPower")) return;   // a grenade in his hands the engine charges: the ability's weapon would throw it
+	skAb[AB_T][p] = t;
+	int slot = 0;
+	switch (c)
+	{
+	case 0:                        // Hunter: Dual Wield (both guns fire) once he is in good range
+		if (d < 900) slot = 1;
+		break;
+	case 1:                        // Scouter: the tracker dart at a hider near and in its aim (seek-role.acs): on its radar for 15 s
+		if (sk_scout_dart(p, t, d)) slot = 2;
+		break;
+	case 2:                        // Berserker: Bloodlust (speed) to close a gap
+		if (d > 200) slot = 1;
+		break;
+	case 3:                        // Terminator: the Karasawa bolt flies level along his view: only at a hider on his
+		                           // level and in his aim; else the Devastators (and their speed) from mid range
+		if (d < 1500)
+			if (sk_abs(GetActorZ(SK_BASE_TID + skFoe[p]) - GetActorZ(0)) < 24.0)
+				if (sk_abs(sk_adiff(skQAng, skViewAng[p])) < 0.008) slot = 1;
+		if (!slot)
+			if (d < 700) slot = 2;
+		break;
+	}
+	if (!slot) return;
+	if (!sk_ability_ready(c, slot)) return;
+	ACS_NamedExecuteAlways("HNS_ActivateAbility", 0, slot);
+	if (c == 1) sk_scout_tracked(p, t);
+	if (skLog) Log(s:"SKABILITY ", d:t, s:" p", d:p, s:" class ", d:c, s:" slot ", d:slot, s:" at ", d:d);
+}
+
+// ---- class movement to a hider on higher ground
+//
+// A seeker that sees the hider it is after (or saw him up there a moment ago) more than SK_VM_RISE above its feet and
+// within SK_VM_NEAR, where its legs do not take it (no walk route, or SK_VM_WAIT tics of walking have not brought it
+// level), goes up the way its class can: it runs at the face below him and then
+// - Berserker (wall climb): jumps, and presses jump again every 8 tics while it is 16 or more off the floor, facing the
+//   wall (Passives.acs wallClimbing thrusts it up 12 a press, every JUMP_COOLDOWN_TICS 7 at most);
+// - Terminator (charge jump): holds jump against the face until the charge is enough for the height and lets go on
+//   the ground (Passives.acs chargeableJump: 45 + 10 a charge level, a level every 30 tics held);
+// - Tactician (double jump): holds jump: the second jump comes 5 tics into the first (Passives.acs doubleJump).
+// The Scouter flies (seek-role.acs sk_jet_chase, with the same waiting rule). Which class has which passive is the
+// game's table (HNS_HasPassive), asked only when a way up is wanted.
+
+// Is there a face 32 ahead along the view, at `up` over its feet: the test of the passives' own wall detector.
+function int sk_vm_wall (int p, int up)
+{
+	int a = skViewAng[p];
+	int ok = Spawn("PlayerWallDetector", GetActorX(0) + cos(a) * SK_VM_FACE, GetActorY(0) + sin(a) * SK_VM_FACE, GetActorZ(0) + up, SK_VM_PROBE_TID, 0);
+	if (ok) Thing_Remove(SK_VM_PROBE_TID);         // never left behind
+	return !ok;
+}
+
+// The charge level whose leap clears `rise` (the leap is (45 + 10 x level) / 4 units a tic up, gravity 1 a tic), 6: none.
+function int sk_vm_level (int rise)
+{
+	for (int lv = 0; lv <= 5; lv++)
+	{
+		int v = (45 + 10 * lv) * 0.25, z = 0;
+		while (v > 0) { z += v; v -= 1.0; }
+		if (z >= (rise + 16) << 16) return lv;
+	}
+	return 6;
+}
+
+// Hider at (x, y, z), the place the team knows him at, is on a ledge or roof above this seeker that the walk data does
+// not reach and its class's move does (the Scouter's jetpack, the Berserker's wall climb, the Terminator's charge jump
+// to level 5, the Tactician's double jump to SK_VM_DJUMP), and it has not failed there twice: 1. Such a seeker goes up
+// after him. The Hunter can also use the grapple within range (sk_gr_reaches).
+function int sk_vm_reaches (int p, int x, int y, int z)
+{
+	int rise = z - (GetActorZ(0) >> 16);
+	if (rise <= SK_VM_RISE) return 0;
+	int s = sk_spot_at(x, y, z);
+	if (s >= 0)
+		if (sk_abs(sk_sx(s) - x) + sk_abs(sk_sy(s) - y) < 128)
+			if (sk_abs(sk_sz(s) - z) < 32) return 0;                    // the walker goes there
+	if (skAb[AB_VN][p] >= SK_VM_TRIES)
+		if (sk_abs(skAb[AB_VNX][p] - x) + sk_abs(skAb[AB_VNY][p] - y) < SK_VM_RETRY) return 0;
+	int c = PlayerClass(p) - SK_SEEKER_CLASS;
+	if (c == 0) return sk_gr_reaches(p, x, y, z);                       // the Hunter's grapple (seek-grapple.acs)
+	if (c == 1) return 1;
+	if (c == 2) return ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_WALL_CLIMB);
+	if (c == 3) if (sk_vm_level(rise) <= 5) return ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_CHARGE_JUMP);
+	if (c == 5) if (rise <= SK_VM_DJUMP) return ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_DOUBLE_JUMP);
+	return 0;
+}
+
+function void sk_vm_end (int p, int t, str why)
+{
+	if (skLog) Log(s:"SKVMEND ", d:t, s:" p", d:p, s:" kind ", d:skAb[AB_VK][p], s:" ", s:why, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16,
+		s:" aimed ", d:skAb[AB_VZ][p], s:" after ", d:t - skAb[AB_VT0][p]);
+	if (StrICmp(why, "reached"))
+	{
+		// failed here: once more at most, then not again near this place in this life
+		if (sk_abs(skAb[AB_VNX][p] - skAb[AB_VX][p]) + sk_abs(skAb[AB_VNY][p] - skAb[AB_VY][p]) < SK_VM_RETRY) skAb[AB_VN][p]++;
+		else skAb[AB_VN][p] = 1;
+		skAb[AB_VNX][p] = skAb[AB_VX][p]; skAb[AB_VNY][p] = skAb[AB_VY][p];
+	}
+	skAb[AB_VM][p] = 0; skAb[AB_VUP][p] = 0;
+	skRePlan[p] = 0;
+}
+
+// The hider it is after is above it where its legs do not take it: 1 when it should go up its class's way. The waiting
+// rule is the Scouter's jetpack's too (seek-role.acs sk_jet_chase). zx, zy, zz: where it saw him (map units).
+function int sk_vm_above (int p, int t, int zx, int zy, int zz)
+{
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16, z = GetActorZ(0) >> 16;
+	int flat = sk_abs(zx - x) + sk_abs(zy - y);
+	if (zz - z <= SK_VM_RISE || flat > SK_VM_NEAR + SK_VM_NEAR / 2 || t - skSaw[SK_SAW_K][p] > SK_VM_SEEN) { skAb[AB_VUP][p] = 0; return 0; }
+	if (skAb[AB_VN][p] >= SK_VM_TRIES)
+		if (sk_abs(skAb[AB_VNX][p] - zx) + sk_abs(skAb[AB_VNY][p] - zy) < SK_VM_RETRY) return 0;
+	// off the walk data, or no way there now: at once
+	int s = sk_spot_at(zx, zy, zz), way = 0;
+	if (s >= 0)
+		if (sk_abs(sk_sx(s) - zx) + sk_abs(sk_sy(s) - zy) < 128)
+			if (sk_abs(sk_sz(s) - zz) < 32)
+			{
+				int from = sk_cell_here(p);
+				way = 1;
+				if (from >= 0) way = nv(10, from, skSpotCell[skS0 + s]);
+			}
+	if (!way) return 1;
+	// a way there, but a long one: it has walked SK_VM_WAIT tics with him above and near and is not up there yet
+	if (!skAb[AB_VUP][p]) skAb[AB_VUP][p] = t;
+	return t - skAb[AB_VUP][p] >= SK_VM_WAIT;
+}
+
+// A tic of the chase: 1 while the way up steers the legs (its keys in skAb[AB_KEYS][p]). seen: it sees him now.
+function int sk_vm_chase (int p, int t, int seen)
+{
+	int ph = skAb[AB_VM][p];
+	skAb[AB_KEYS][p] = 0;
+	if (skSaw[SK_SAW_K][p] == t) if (ph) { skAb[AB_VX][p] = skSaw[SK_SAW_X][p] >> 16; skAb[AB_VY][p] = skSaw[SK_SAW_Y][p] >> 16; skAb[AB_VZ][p] = skSaw[SK_SAW_Z][p] >> 16; }
+	int z = GetActorZ(0), fl = GetActorFloorZ(0);
+	int air = z - fl;
+	if (!ph)
+	{
+		int c = PlayerClass(p) - SK_SEEKER_CLASS;
+		if (c != 2 && c != 3 && c != 5) return 0;               // the Scouter flies (seek-role.acs); the rest have no way up
+		if (air > 2.0) return 0;
+		// none off a high place: the chase steers a seeker on a sill at the room under it, and a climb's sk_vm_from
+		// would put the walker-checked way down (AB_DS 1) in place of the way off the sill (AB_DS 3)
+		if (skAb[AB_DS][p] >= 3) return 0;
+		int zx = skSaw[SK_SAW_X][p] >> 16, zy = skSaw[SK_SAW_Y][p] >> 16, zz = skSaw[SK_SAW_Z][p] >> 16;
+		if (!sk_vm_above(p, t, zx, zy, zz)) return 0;
+		if (sk_abs(zx - (GetActorX(0) >> 16)) + sk_abs(zy - (GetActorY(0) >> 16)) > SK_VM_NEAR) return 0;   // nearer first (the walk)
+		int rise = zz - (z >> 16), kind = 0;
+		if (c == 2) { if (ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_WALL_CLIMB)) kind = 1; }
+		else if (c == 3) { if (ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_CHARGE_JUMP)) if (sk_vm_level(rise) <= 5) kind = 2; }
+		else if (ACS_NamedExecuteWithResult("HNS_HasPassive", p, SK_PASSIVE_DOUBLE_JUMP)) if (rise <= SK_VM_DJUMP) kind = 3;
+		if (!kind)
+		{
+			skAb[AB_VN][p] = SK_VM_TRIES; skAb[AB_VNX][p] = zx; skAb[AB_VNY][p] = zy;      // not asked again here
+			return 0;
+		}
+		sk_stop(p);
+		skAb[AB_VM][p] = 1; skAb[AB_VK][p] = kind; skAb[AB_VT][p] = t; skAb[AB_VT0][p] = t;
+		skAb[AB_VX][p] = zx; skAb[AB_VY][p] = zy; skAb[AB_VZ][p] = zz; skAb[AB_VZ0][p] = fl >> 16;
+		skAb[AB_VLV][p] = sk_vm_level(rise);
+		sk_vm_from(p);
+		if (skLog) Log(s:"SKVM ", d:t, s:" p", d:p, s:" kind ", d:kind, s:" from ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:z >> 16,
+			s:" to ", d:zx, s:" ", d:zy, s:" ", d:zz, s:" rise ", d:rise, s:" waited ", d:(t - skAb[AB_VUP][p]) * (skAb[AB_VUP][p] > 0));
+		ph = 1;
+	}
+	sk_stop(p);
+	int since = t - skAb[AB_VT][p], kd = skAb[AB_VK][p];
+	int dx = (skAb[AB_VX][p] << 16) - GetActorX(0), dy = (skAb[AB_VY][p] << 16) - GetActorY(0);
+	int flat = VectorLength(dx, dy) >> 16;
+	int ahead = 0;
+	if (sk_abs(sk_adiff(VectorAngle(dx, dy), skViewAng[p])) < 0.06) ahead = 100;   // forward only while it faces him
+	if (ph == 1)                                       // the run at the face below him
+	{
+		if (since > SK_VM_RUN || flat < 16) { sk_vm_end(p, t, "noface"); return 0; }
+		skAb[AB_KEYS][p] = ahead;
+		if (!ahead) return 1;
+		// the face: the detector, or pressed against something for 12 tics (a corner of it, a rail: the climb and the
+		// leap try it; the detector missed the face from a corner in 2 of 3 runs at DEATHROW's ledge 729)
+		int pressed = 0;
+		if (since > 12)
+			if (sk_abs(GetActorVelX(0)) + sk_abs(GetActorVelY(0)) < 1.0) pressed = 1;
+		if (!pressed)
+			if (!sk_vm_wall(p, SK_VM_RISE - 8)) return 1;
+		skAb[AB_VT][p] = t;
+		if (kd == 2) { skAb[AB_VM][p] = 3; skAb[AB_KEYS][p] = 100 | SK_K_JUMP; return 1; }
+		skAb[AB_VM][p] = 2; skAb[AB_VJ][p] = t;
+		skAb[AB_KEYS][p] = 100 | SK_K_JUMP;
+		return 1;
+	}
+	if (ph == 3)                                       // the charge, held against the face; let go on the ground
+	{
+		skAb[AB_KEYS][p] = 100 | SK_K_JUMP;
+		if (since > 30 * skAb[AB_VLV][p] + 70) { sk_vm_end(p, t, "nocharge"); return 1; }
+		if (since > 8)
+			if (CheckInventory("JumpCharge") >= skAb[AB_VLV][p])
+				if (air == 0)
+				{
+					skAb[AB_KEYS][p] = 100;                            // the release: the passive leaps on it
+					skAb[AB_VM][p] = 2; skAb[AB_VT][p] = t;
+					if (skLog) Log(s:"SKVMLEAP ", d:t, s:" p", d:p, s:" charge ", d:CheckInventory("JumpCharge"), s:" held ", d:since);
+				}
+		return 1;
+	}
+	// in the air (ph 2): forward against the face and over its top
+	skAb[AB_KEYS][p] = 100;
+	if (kd == 1)                                       // wall climb: a fresh press each 8 tics, 16 or more air the floor
+	{
+		// no more presses once its feet are over the ledge's top: it settles onto the edge instead of rising on up the
+		// wall behind (TARNHILL's ledge 1520: it hung 22 over the top for 5 s)
+		if (air >= 16.0)
+			if (z < (skAb[AB_VZ][p] + 4) << 16)
+				if (t - skAb[AB_VJ][p] >= 8) { skAb[AB_VJ][p] = t; skAb[AB_KEYS][p] |= SK_K_JUMP; }
+	}
+	else if (kd == 3)
+	{
+		if (since < 12) skAb[AB_KEYS][p] |= SK_K_JUMP;            // held: the second jump comes on its own
+	}
+	if (since > 4)
+		if (air < 1.0)
+		{
+			if ((fl >> 16) >= skAb[AB_VZ][p] - 24) sk_vm_end(p, t, "reached");
+			else if ((fl >> 16) <= skAb[AB_VZ0][p] + 24) sk_vm_end(p, t, "fell");
+			else sk_vm_end(p, t, "lower");
+			return 1;
+		}
+	if (since > SK_VM_AIR) { sk_vm_end(p, t, "time"); return 1; }
+	return 1;
+}
+
+// ---- the way down: a seeker that went up (a climb, a leap, a flight) onto a ledge the walk data leaves out has no
+// walk route off it, and every place it asks for is refused (sk_next): a Scouter that flew onto TARNHILL's ledge at
+// (656, 8368) and caught the hider there stood on it for the last 150 s of the round (2026-12-10). Searching, it walks
+// back toward where it went up from, which takes it over the ledge's edge, until it stands on the data again.
+
+// It goes up from here (the activator: the bot, on the data).
+function void sk_vm_from (int p)
+{
+	if (skAb[AB_DS][p] >= 3) return;                 // a way down off a high place is kept (sk_high_down)
+	skAb[AB_DX][p] = GetActorX(0) >> 16; skAb[AB_DY][p] = GetActorY(0) >> 16; skAb[AB_DS][p] = 1;
+}
+
+// A tic of the search: 1 while the way down steers it (its keys in skAb[AB_KEYS][p]). With legs set the mode keeps the
+// view, and skAb[AB_KEYS][p] is the heading to walk (sk_down_keys).
+function int sk_vm_down (int p, int t, int legs)
+{
+	int ds = skAb[AB_DS][p];
+	if (!ds) return 0;
+	if (ds >= 3) { if (sk_jet_down(p)) { skAb[AB_DT][p] = t; return 0; } }   // a refuel waits (seek-role.acs); a flight holds the clock
+	else if (sk_jet_on(p)) return 0;
+	if (ds == 1)
+	{
+		if ((t + p) % SK_DOWN_EVERY) return 0;
+		if (GetActorZ(0) - GetActorFloorZ(0) > 2.0) return 0;
+		if (ACS_NamedExecuteWithResult("NV_Call", 11, GetActorX(0) >> 16, GetActorY(0) >> 16, GetActorZ(0) >> 16) >= 0) { skAb[AB_DS][p] = 0; return 0; }
+		sk_stop(p);
+		skAb[AB_DS][p] = 2; skAb[AB_DT][p] = t;
+		if (skLog) Log(s:"SKDOWN0 ", d:t, s:" p", d:p, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16,
+			s:" to ", d:skAb[AB_DX][p], s:" ", d:skAb[AB_DY][p]);
+	}
+	int dx = (skAb[AB_DX][p] << 16) - GetActorX(0), dy = (skAb[AB_DY][p] << 16) - GetActorY(0);
+	int since = t - skAb[AB_DT][p], why = 0;
+	// Off a high place it is down once its floor is a step under the place's: the walk data's answer there is not
+	// asked, as a cell under the sill can answer for the sill (gap 24 on DEATHROW: a Scouter stood on it 84 s, re2-cf-2)
+	int high = (GetActorFloorZ(0) >> 16) >= skAb[AB_VZ0][p] - 24;
+	if (ds >= 3) { if (!high) if (GetActorZ(0) - GetActorFloorZ(0) <= 2.0) why = 1; }
+	else if (!(since & 7))
+		if (GetActorZ(0) - GetActorFloorZ(0) <= 2.0)
+			if (ACS_NamedExecuteWithResult("NV_Call", 11, GetActorX(0) >> 16, GetActorY(0) >> 16, GetActorZ(0) >> 16) >= 0) why = 1;
+	if (!why) if (since > SK_DOWN_TICS) why = 2;
+	// Off a high place "there" is no end: the take-off lies under the lip (gap 16's 16 units from its edge), and a seeker
+	// within 24 of it still stood on the sill (cb1-2, 2026-12-11); it ends on the drop or on its time only
+	if (!why) if (ds < 3) if (sk_abs(dx) + sk_abs(dy) < 24.0) why = 3;
+	// Its time up and still at the sill's height: said, and one more try straight away from the cell the walker takes it
+	// for (the room behind the sill, 23 under it); then given up to the walker
+	if (why == 2) if (ds >= 3) if (high)
+	{
+		int c = ACS_NamedExecuteWithResult("NV_Call", 11, GetActorX(0) >> 16, GetActorY(0) >> 16, GetActorZ(0) >> 16);
+		int ox = GetActorX(0) >> 16, oy = GetActorY(0) >> 16, cx = 0, cy = 0;
+		if (c >= 0) { cx = nv(7, c, 0); cy = nv(7, c, 1); }
+		if (skLog) Log(s:"SKDOWNHIGH ", d:t, s:" p", d:p, s:" at ", d:ox, s:" ", d:oy, s:" ", d:GetActorZ(0) >> 16, s:" floor ", d:GetActorFloorZ(0) >> 16,
+			s:" cell ", d:c, s:" at ", d:cx, s:" ", d:cy, s:" ", d:nv(7, sk_max(c, 0), 2), s:" try ", d:ds - 2);
+		if (ds == 3) if (c >= 0) if (cx != ox || cy != oy)
+		{
+			int el = sk_max(1, sk_abs(ox - cx) + sk_abs(oy - cy));
+			skAb[AB_DX][p] = ox + (ox - cx) * SK_DOWN_AWAY / el; skAb[AB_DY][p] = oy + (oy - cy) * SK_DOWN_AWAY / el;
+			skAb[AB_DS][p] = 4; skAb[AB_DT][p] = t;
+			dx = (skAb[AB_DX][p] << 16) - GetActorX(0); dy = (skAb[AB_DY][p] << 16) - GetActorY(0);
+			why = 0;                                   // steered toward the new point this tic (its keys below)
+		}
+	}
+	if (why)
+	{
+		skAb[AB_DS][p] = 0;
+		str w = "down";
+		if (why == 2) w = "time";
+		if (why == 3) w = "there";
+		if (skLog) Log(s:"SKDOWNEND ", d:t, s:" p", d:p, s:" ", s:w, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16,
+			s:" ", d:GetActorZ(0) >> 16, s:" after ", d:since);
+		skPause[p] = 0;
+		return 0;
+	}
+	int yaw = VectorAngle(dx, dy);
+	if (legs) { skAb[AB_KEYS][p] = yaw; return 1; }
+	sk_view(p, yaw, 0, SK_TURN_LOOK, SK_PITCH_MAX);
+	skAb[AB_KEYS][p] = 0;
+	if (sk_abs(sk_adiff(yaw, skViewAng[p])) < 0.06) skAb[AB_KEYS][p] = 100;
+	return 1;
+}
+
+// Off a high place in a chase or a Tactician's camp: the way down owns the legs, forward and sideways toward its aim
+// and no jump, while the view, the aim and the fire stay the mode's, as a player who spots someone from a window
+// keeps shooting while he steps off. The walker takes a seeker on a sill for the room under it, and the chase walked
+// it into the sill's wall (cbg16-1 2026-12-12). sk_move takes these legs over the walker's and drops its jump.
+function int sk_down_keys (int p, int t, int keys)
+{
+	if (skAb[AB_DS][p] < 3) return keys;
+	if (skMode[p] != SK_MODE_CHASE) if (skMode[p] != SK_MODE_CAMP) return keys;   // searching, sk_vm_down steers it all
+	if (!sk_vm_down(p, t, 1)) return keys;
+	int a = sk_adiff(skAb[AB_KEYS][p], skViewAng[p]);
+	int f = (100 * cos(a)) >> 16, s = -((100 * sin(a)) >> 16);
+	keys &= ~(0xFFFF | SK_K_JUMP);
+	if (f < 0) keys |= SK_K_BACK | -f; else keys |= f;
+	if (s < 0) keys |= SK_K_LEFT | (-s << 8); else keys |= s << 8;
+	return keys;
+}
+
+// 1 while the way down off a high place owns the legs (sk_move drops the walker's jump)
+function int sk_down_legs (int p) { return skAb[AB_DS][p] >= 3; }
+
+// ---- off the walk data. A bot on its feet where no nav cell is (a ledge, a hole, a roof the data does not cover yet)
+// gets no walk: the walker looks for the nearest cell 128 units round its feet and within a step of them (navwalk.acs
+// nw_nearest). A bot outside the graph steers itself toward the hider
+// (seek-fight.acs sk_off_chase), or, with nobody to go after, a look round and then straight to the nearest walk spot
+// it can drop or step down to, where its own walk carries on.
+#define SK_OFF_STUCK 12           // tics stood still off the data before it steers itself
+#define SK_OFF_LOOK 36            // tics of its look round (one full turn at SK_TURN_LOOK)
+#define SK_OFF_STEP 24            // a spot no higher than this over its feet is one it can step or drop to
+#define SK_OFF_FALL 160           // ... and a drop deeper than this ahead is not run off toward a place not below it
+#define SK_OFF_DEEP 320           // a spot this far under its feet is a last choice (a fall it may not live through)
+#define SK_OFF_JUMP 18            // tics between two jumps at something in the way
+
+// The walk spot nearest (x, y) on the flat that it can drop or step down to from height z, in the 5 by 5 squares of the
+// spot grid (256 units a square) round it; when they hold none it can, the nearest higher one in them. -1 when those
+// squares hold no spot at all.
+function int sk_off_spot (int x, int y, int z)
+{
+	int gx = (x - skX0) >> 8, gy = (y - skY0) >> 8;
+	int best = -1, bd = 0x7FFFFFFF, any = -1, ad = 0x7FFFFFFF;
+	for (int j = gy - 2; j <= gy + 2; j++)
+	{
+		if (j < 0 || j >= skGH) continue;
+		for (int i = gx - 2; i <= gx + 2; i++)
+		{
+			if (i < 0 || i >= skGW) continue;
+			int g = skG0 + i + j * skGW;
+			for (int q = skGrid[g]; q < skGrid[g + 1]; q++)
+			{
+				int d = sk_abs(sk_sx(q) - x) + sk_abs(sk_sy(q) - y);
+				if (z - sk_sz(q) > SK_OFF_DEEP) d += 4096;           // a pit's floor only when nothing else is near
+				if (sk_sz(q) <= z + SK_OFF_STEP) { if (d < bd) { bd = d; best = q; } }
+				else if (d < ad) { ad = d; any = q; }
+			}
+		}
+	}
+	if (best < 0) return any;
+	return best;
+}
+
+// The keys that move the bot toward angle a whatever way it looks (forward and strafe of the view).
+function int sk_off_keys (int p, int a)
+{
+	int rel = sk_adiff(a, skViewAng[p]);
+	int f = (100 * cos(rel)) >> 16, sd = -(100 * sin(rel)) >> 16;
+	int keys = 0;
+	if (f < 0) keys |= SK_K_BACK;
+	if (sd < 0) keys |= SK_K_LEFT;
+	return keys | sk_abs(f) | (sk_abs(sd) << 8);
+}
+
+// A jump when it presses on and does not move (a step or a crate in the way), at most every SK_OFF_JUMP tics.
+function int sk_off_hop (int p, int t)
+{
+	if (t - skAb[AB_OJ][p] < SK_OFF_JUMP) return 0;
+	if (GetActorZ(0) - GetActorFloorZ(0) > 2.0) return 0;
+	if (VectorLength(GetActorVelX(0), GetActorVelY(0)) > 2.0) return 0;
+	skAb[AB_OJ][p] = t;
+	return SK_K_JUMP;
+}
+
+// The heading nearest angle a (a itself, then 1/16 turn steps either side up to a quarter turn) whose floor ahead is
+// not a drop (sk_off_cliff), as 0..0xFFFF, or -1 when each of them is.
+function int sk_off_way (int a)
+{
+	for (int k = 0; k <= 4; k++)
+	{
+		if (!sk_off_cliff(a + k * 0.0625)) return (a + k * 0.0625) & 0xFFFF;
+		if (k) if (!sk_off_cliff(a - k * 0.0625)) return (a - k * 0.0625) & 0xFFFF;
+	}
+	return -1;
+}
+
+// Is the floor SK_OFF_LOOKAHEAD units along angle a more than SK_OFF_FALL under its feet?
+#define SK_OFF_LOOKAHEAD 48
+function int sk_off_cliff (int a)
+{
+	int x = GetActorX(0) + SK_OFF_LOOKAHEAD * cos(a), y = GetActorY(0) + SK_OFF_LOOKAHEAD * sin(a);
+	return GetSectorFloorZ(0, x >> 16, y >> 16) < GetActorFloorZ(0) - (SK_OFF_FALL << 16);
+}
+
+// A tic of the search (or of a chase that has nobody to go after): 1 while it steers itself back onto the data,
+// its keys in skAb[AB_KEYS][p]. Only once it has stood still off the data for SK_OFF_STUCK tics: a walk that gets
+// it back on its own is left alone.
+function int sk_off_back (int p, int t)
+{
+	if (!skAb[AB_OFFT][p]) { skAb[AB_OL][p] = 0; return 0; }
+	if (skAb[AB_OL][p] <= 0)
+	{
+		if ((skAb[AB_OFFS][p] >> 16) < SK_OFF_STUCK) return 0;
+		sk_stop(p);
+		skAb[AB_OL][p] = t; skAb[AB_OSP][p] = 0;
+		if (skLog) Log(s:"SKOFFBACK ", d:t, s:" p", d:p, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16,
+			s:" mode ", d:skMode[p], s:" goal ", d:skGoal[p]);
+	}
+	skAb[AB_KEYS][p] = 0;
+	if (t - skAb[AB_OL][p] < SK_OFF_LOOK)                 // a look round first: is he up here with it?
+	{
+		sk_view(p, skViewAng[p] + 0.25, 0, SK_TURN_LOOK, SK_PITCH_MAX);
+		return 1;
+	}
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16, z = GetActorZ(0) >> 16;
+	// the spot search reads 25 grid squares (about 6700 instructions): every SK_OFF_RESPOT tics, not each tic (cfin2-16
+	// 2026-12-11: it made the seeker's cost per tic 12 % higher)
+	if (!skAb[AB_OSP][p] || !((t + p) % SK_OFF_RESPOT)) skAb[AB_OSP][p] = sk_off_spot(x, y, z) + 1;
+	int s = skAb[AB_OSP][p] - 1;
+	if (s < 0) return 0;
+	int a = VectorAngle((sk_sx(s) - x) << 16, (sk_sy(s) - y) << 16);
+	// Steered at the spot and still not moving after its look: an eighth of a turn more to one side, then the other,
+	// every SK_OFF_JUMP tics, so it does not stand pressed on one wall. The division rounds toward zero, so k is 0 from a
+	// stop of 56 tics (the first a 4-tic count reaches past 54) to 89, then 1, 2, ... every 18 tics.
+	int k = ((skAb[AB_OFFS][p] >> 16) - 2 * SK_OFF_LOOK) / SK_OFF_JUMP;
+	if (k >= 0) a += (1 - 2 * (k & 1)) * (k / 2 + 1) * 0.125;
+	sk_view(p, a, 0, SK_TURN_LOOK, SK_PITCH_MAX);
+	skAb[AB_KEYS][p] = sk_off_keys(p, a) | sk_off_hop(p, t);
+	return 1;
+}
+
+// ---- a stalled search walk: the walker can stop and recover between two cells for good where something it does not
+// know about holds the body (a Scouter at DEATHROW's hologram ring, (625, -331, 315), for 215 s of a 300 s round, 8
+// seekers, 2026-12-10; the base pack did the same there for 164 s). 1 when the walk to its place has made less than
+// SK_STALL_MOVE headway (|x| + |y| + |z|) in SK_STALL_TICS; checked once each SK_STALL_TICS of a walk.
+function int sk_walk_stalled (int p, int t)
+{
+	int fresh = skAb[AB_WT][p] < skGoT[p];                // a new walk since the last look: start counting
+	if (!fresh) if (t - skAb[AB_WT][p] < SK_STALL_TICS) return 0;     // (most tics: no position read)
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16, z = GetActorZ(0) >> 16;
+	if (fresh)
+	{
+		skAb[AB_WX][p] = x; skAb[AB_WY][p] = y; skAb[AB_WZ][p] = z; skAb[AB_WT][p] = t;
+		return 0;
+	}
+	int moved = sk_abs(x - skAb[AB_WX][p]) + sk_abs(y - skAb[AB_WY][p]) + sk_abs(z - skAb[AB_WZ][p]);
+	skAb[AB_WX][p] = x; skAb[AB_WY][p] = y; skAb[AB_WZ][p] = z; skAb[AB_WT][p] = t;
+	return moved < SK_STALL_MOVE;
+}
+
+// A new life (sk_reset)
+function void sk_vm_reset (int p)
+{
+	skAb[AB_VM][p] = 0; skAb[AB_VUP][p] = 0; skAb[AB_VN][p] = 0; skAb[AB_VNX][p] = 0; skAb[AB_VNY][p] = 0; skAb[AB_DS][p] = 0; skAb[AB_WT][p] = 0;
+	skAb[AB_HP][p] = 0; skAb[AB_HN][p] = 0;
+}
+
+// ---- the Terminator's empty rifle (2026-12-11) ----
+// His rifle spends 3 Cell a shot and its cells come back only while he stands still (Terminator.dec Spawn: +30 each
+// 35 tics, STATES.acs rechargeWeapon). A bot that fired for long ran dry, and the engine put the hand grenade in his
+// hands (it ranks above the rifle); the bot's short presses dropped it beside him (150 damage in 172 units): he killed
+// himself in 7 of 22 DEATHROW rounds (dg0, dg1). The bot does not use the grenade: four rule sets for a safe throw
+// left hazards each time (gr1-gr4; docs/bots-seekers.md, "Not done: grenades"). With the rifle under a
+// shot fire stays up, so the engine never brings the grenade up, and he stands to recharge instead, as a player would.
+#define SK_RCH_LOW 60             // with fewer cells than this and nobody seen for SK_RCH_UNSEEN tics, on the walk data,
+#define SK_RCH_UNSEEN 35          // he stands to recharge,
+#define SK_RCH_FULL 150           // until he has this many, sees a hider, or has stood SK_RCH_MAX tics
+#define SK_RCH_MAX 210
+#define SK_RCF_SHOT 3             // in a fight: under a shot's cells (Weapons.dec AmmoUse) he stands still, fire up,
+#define SK_RCF_MAX 75             // until a recharge step comes (35 tics), at most this long
+#define SK_RCB_AWAY 96            // a stand that ended on its time without a recharge step is not begun again until he is
+                                  // this far (|x| + |y|) from where it was
+
+// Standing still gives no cells where the engine keeps him out of his Spawn state: it puts a player from See to Spawn
+// only on the ground, with no move keys and under STOPSPEED (p_mobj.cpp 2563-2580, P_XYMovement), and only the Spawn
+// state counts the 35 tics (Terminator.dec). So: in the air or swimming above the floor, on a conveyor, current or
+// pusher, sliding on ice, pushed by a blast (the Rocketeer's launcher), or a stand shorter than 35 tics. A stand that
+// ran out of time there would begin again the next tic and he would stand there for good (coordinator's review of
+// 0caac7a): such a stand marks the place, and he does not stand again until he has moved on from it.
+
+// 1 while he may stand to recharge here: on the ground, head out of the water, not in a high look, its way up or down,
+// or the jetpack, and away from the place of a stand that gave nothing.
+function int sk_term_can (int p)
+{
+	if (GetActorZ(0) - GetActorFloorZ(0) > 2.0) return 0;
+	if (GetActorProperty(0, APROP_Waterlevel) >= 3) return 0;
+	// a stand stops the walk (sk_stop), and the high look's timers run on while he stands: begun in the middle of one it
+	// ended it "far" or "time", and in the way down (AB_DS 3) it left him on the sill (case B)
+	if (skAb[AB_HP][p]) return 0;
+	// a way down off a high place (AB_DS 3, 4) is walked in every mode (sk_down_keys); the one a climb arms (AB_DS 1, 2)
+	// only by the search (sk_vm_down), and a stand there waits for it. In a chase it is idle: blocking there, it held ex-S1's
+	// Terminator with an empty rifle and no stand for the rest of the round (cells 0 in 105 of 218 chase seconds, tdg-S1)
+	if (skAb[AB_DS][p] >= 3) return 0;
+	if (skAb[AB_DS][p]) if (skMode[p] != SK_MODE_CHASE) return 0;
+	if (skAb[AB_VM][p]) return 0;
+	if (sk_jet_on(p)) return 0;
+	int b = skAb[AB_RCB][p];
+	if (!b) return 1;
+	int d = sk_abs((GetActorX(0) >> 16) - (((b >> 16) & 0xFFFF) - 32768)) + sk_abs((GetActorY(0) >> 16) - ((b & 0xFFFF) - 32768));
+	if (d < SK_RCB_AWAY) return 0;
+	if (skLog) Log(s:"SKRCHAWAY ", d:Timer(), s:" p", d:p, s:" moved ", d:d);
+	skAb[AB_RCB][p] = 0;
+	return 1;
+}
+
+// A stand ended on its time without a recharge step: the place is marked (sk_term_can).
+function void sk_term_spot (int p, int t, int cell)
+{
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16;
+	skAb[AB_RCB][p] = ((x + 32768) << 16) | ((y + 32768) & 0xFFFF);
+	if (skLog) Log(s:"SKRCHNONE ", d:t, s:" p", d:p, s:" cells ", d:cell, s:" at ", d:x, s:" ", d:y, s:" ", d:GetActorZ(0) >> 16);
+}
+
+// The Terminator's fire (the keys of this tic in, the keys out): his rifle only. With the grenade in his hands (the
+// engine's pick, or a respawn) fire stays up and the rifle is asked back (SetWeapon takes it once it holds a shot);
+// with the rifle under a shot he stands to recharge (sk_term_fight). Other classes pass through.
+function int sk_term_keys (int p, int t, int keys)
+{
+	if (PlayerClass(p) - SK_SEEKER_CLASS != 3) return keys;
+	if (skAb[AB_RCH][p]) if (skMode[p] == SK_MODE_CHASE)        // a hider seen: the recharge stand is over
+	{
+		if (skLog) Log(s:"SKRCHEND ", d:t, s:" p", d:p, s:" cells ", d:CheckInventory("Cell"), s:" after ", d:t - skAb[AB_RCH][p], s:" seen");
+		skAb[AB_RCH][p] = 0;
+	}
+	// A recharge stand in a fight runs to its end: begun, it was left whenever the chase's keys changed for a tic, and in
+	// gr2-l1 / gr2-l2 five began and none reached the 35 still tics a recharge step takes
+	if (skAb[AB_RCF][p]) return sk_term_fight(p, t, keys & ~SK_K_FIRE);   // it ends itself where he cannot stand
+	int empty = CheckInventory("Cell") < SK_RCF_SHOT;
+	if (CheckWeapon("TerminatorGrenade"))
+	{
+		keys &= ~SK_K_FIRE;
+		if (!((t + p) % 10)) SetWeapon("TerminatorPlasmaRifle");
+		if (empty) if (sk_term_can(p)) return sk_term_fight(p, t, keys);
+		return keys;
+	}
+	if (!empty || !CheckWeapon("TerminatorPlasmaRifle")) return keys;   // the Devastators fire their own rockets
+	if (!sk_term_can(p)) return keys & ~SK_K_FIRE;   // fire up and on with the chase's (or the swim's) keys
+	return sk_term_fight(p, t, keys & ~SK_K_FIRE);
+}
+
+// In a chase with the rifle under a shot: he stands still with fire up until a recharge step comes (Terminator.dec
+// Spawn: +30 cells after 35 tics standing), at most SK_RCF_MAX, then fights on with them. With the hider kept in sight
+// the search's stand (sk_term_recharge) never came, and he spent the rest of the round unarmed (gr1: 875 to 1750 tics
+// at 0 cells a round). The keys out: none (the view stays the chase's).
+function int sk_term_fight (int p, int t, int keys)
+{
+	int cell = CheckInventory("Cell");
+	if (skMode[p] != SK_MODE_CHASE)
+	{
+		if (skAb[AB_RCF][p]) if (skLog) Log(s:"SKRCHFEND ", d:t, s:" p", d:p, s:" cells ", d:cell, s:" after ", d:t - skAb[AB_RCF][p], s:" chase over");
+		skAb[AB_RCF][p] = 0;
+		return keys;
+	}
+	if (!skAb[AB_RCF][p])
+	{
+		skAb[AB_RCF][p] = t;
+		if (skLog) Log(s:"SKRCHF ", d:t, s:" p", d:p, s:" cells ", d:cell, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16);
+	}
+	else if (cell >= SK_RCF_SHOT || t - skAb[AB_RCF][p] > SK_RCF_MAX || !sk_term_can(p))
+	{
+		if (skLog) Log(s:"SKRCHFEND ", d:t, s:" p", d:p, s:" cells ", d:cell, s:" after ", d:t - skAb[AB_RCF][p]);   // cells, SK_RCF_MAX, or he cannot stand here
+		if (cell < SK_RCF_SHOT) if (t - skAb[AB_RCF][p] > SK_RCF_MAX) sk_term_spot(p, t, cell);
+		skAb[AB_RCF][p] = 0;
+		skRePlan[p] = 0;                                          // the chase's walk planned anew
+		return keys;
+	}
+	sk_stop(p);
+	return 0;
+}
+
+// The Terminator with few cells and nobody in sight, on the walk data, stands still to recharge his rifle (and looks
+// round meanwhile: turning keeps the Spawn state), as a player would. 1 while he stands (his keys in skAb[AB_KEYS][p]).
+function int sk_term_recharge (int p, int t)
+{
+	if (PlayerClass(p) - SK_SEEKER_CLASS != 3) return 0;
+	int cell = CheckInventory("Cell");
+	if (skAb[AB_RCH][p])
+	{
+		int end = 0;
+		if (cell >= SK_RCH_FULL) end = 1;
+		if (skAb[AB_OFFT][p]) end = 1;
+		if (skMode[p] == SK_MODE_CHASE) end = 1;
+		if (t - skAb[AB_RCH][p] > SK_RCH_MAX) end = 2;
+		if (!sk_term_can(p)) end = 1;
+		if (end)
+		{
+			if (skLog) Log(s:"SKRCHEND ", d:t, s:" p", d:p, s:" cells ", d:cell, s:" after ", d:t - skAb[AB_RCH][p]);
+			if (end == 2) if (cell < SK_RCH_LOW) sk_term_spot(p, t, cell);
+			skAb[AB_RCH][p] = 0;
+			return 0;
+		}
+	}
+	else
+	{
+		if (cell >= SK_RCH_LOW) return 0;
+		if (skAb[AB_OFFT][p]) return 0;
+		if (t - skSaw[SK_SAW_K][p] < SK_RCH_UNSEEN) return 0;
+		if (!sk_term_can(p)) return 0;
+		skAb[AB_RCH][p] = t;
+		if (skLog) Log(s:"SKRCH ", d:t, s:" p", d:p, s:" cells ", d:cell, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16);
+	}
+	sk_stop(p);
+	sk_view(p, skViewAng[p] + 0.25, 0, SK_TURN_LOOK, SK_PITCH_MAX);
+	skAb[AB_KEYS][p] = 0;
+	return 1;
+}

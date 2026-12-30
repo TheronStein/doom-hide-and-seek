@@ -1,0 +1,1303 @@
+// bots/seek-role.acs
+// System: chaoscore-hns
+// Seeker bots (work in progress), the team roles by class: the Scouter flushes (its radar, its jetpack, its tracker dart), the Tactician camps a narrow way with mines, a laser tripbomb and his sentry, the others chase and come to the team's call-outs (included by bots/SEEKER.acs; docs/bots-seekers.md, "Roles").
+//
+// The Scouter flushes hiders out into the open. The
+// Tactician camps with turrets and trip mines and catches someone as he is flushed out; the rest chase and do the
+// damage. Every role holds with any mix of classes: without a Scouter or a Tactician the others search as before.
+//
+// What a bot knows is what a player of its class would know:
+// - The Scouter's radar (src/acs/RADAR.acs radarSetup, on the Scouter's own screen): every 105 tics a dot for each
+//   living hider within 48 of its 16-unit steps (fixedDistance >> 20 <= 48: about 784 units), flat (no height), and
+//   for a hider his tracker dart hit, a dot at any distance, on the rim when he is out of range. A disguised
+//   Illusionist is a hider's dot too (radarSetup draws a dot for every class under 6). The bot reads a dot's place
+//   SK_RADAR_FUZZ off, as a person reads a small radar.
+// - A call-out marks a sighting for teammates. Every seeker that turns on a hider, and
+//   the Scouter for its radar dots, calls out the place; chasers within reach come after a moment of their own.
+// Abilities are used through the game's ability key script (HNS_ActivateAbility) and the jetpack through the jump
+// key, as a player uses them: src/ is not touched.
+
+#define SK_ROLE_CHASE 0
+#define SK_ROLE_SCOUT 1
+#define SK_ROLE_TACT 2
+
+#define SK_RADAR_TICS 105         // radarSetup's delay between two pings
+#define SK_RADAR_RANGE 784        // a dot is drawn while fixedDistance >> 20 <= 48 (map units, flat)
+#define SK_RADAR_FUZZ 48          // a dot is read this far off, plus a sixteenth of its distance
+#define SK_TRACK_TICS 525         // a tracker dart keeps its hider on the radar this long (Scouter.acs TRACKER_TICS)
+#define SK_DART_RANGE 900         // the dart (80 units a tic) is thrown at a hider in sight within this ...
+#define SK_DART_AIM 0.006         // ... while the aim is this near him (2 degrees)
+#define SK_CONTACT_NEAR 260       // the Scouter stands this near a dot it cannot see: he is above or below
+#define SK_JET_FUEL 40            // the jetpack is only started with this much JetFuel (100 full; 1 every 2 tics flying)
+#define SK_JET_RISE 56            // a hider this much higher than the Scouter, off the walk data: it flies up after him
+#define SK_JET_RANGE 900          // ... within this
+#define SK_JET_HEADROOM 128       // and only with this much room over its head
+#define SK_JET_LOOK 320           // flying up to look for a dot it cannot see: no higher than this over where it rose
+#define SK_JET_TICS 175           // the longest flight
+// Fuel consumption while flying is 1 JetFuel every 2 tics
+// (src/classes/Scouter/Scouter.dec Jetpack), fire held while flying 1 more a tic (src/acs/RADAR.acs jetpackStateHandling
+// 3); standing still gives 20 every 35 tics (Scouter.dec Spawn, src/acs/STATES.acs rechargeWeapon). A flight is only
+// started with the JetFuel it takes, else it stands still for it first.
+#define SK_JET_HOP 10             // tics from the first jump press until the pack lifts it (pressed again 26 over the floor)
+#define SK_JET_ACROSS 4           // units a tic it goes across flying, at the least
+#define SK_JET_SPARE 10           // JetFuel kept over a flight's estimate
+#define SK_JET_FIREFUEL 50        // flying, it holds fire only with this much JetFuel
+#define SK_JET_RETRY (35 * 15)    // no second start from one spot, nor at a place a flight failed at, within this (no spam)
+#define SK_JET_SPOT 128           // ... one spot: this near (|x| + |y|)
+#define SK_REFUEL_WAIT (35 * 8)   // the longest it stands still to refuel
+#define SK_REFUEL_LOST (35 * 3)   // in a chase it gives the refuel up when it has not seen him this long
+#define SK_REFUEL_DOOR 96         // it refuels no nearer than this to a door's cells (|x| + |y|) ...
+#define SK_REFUEL_WALK 105        // ... walking at most this many tics to a spot to refuel
+#define SK_JET_OVER 64            // flying to a place, no higher than this over it: he went down while it flew (it climbed dry, olj2-1)
+#define SK_JET_LOW 4              // a flight ends with this much JetFuel left: it comes down steering, not empty
+#define SK_JET_WALKTO 384          // a place no higher than its feet this near, over level floor, is walked to, not flown to
+#define SK_CALLS 8                // call-outs kept
+#define SK_CALL_REACH 3500        // a chaser comes to a call-out this far off (map units, |x| + |y|)
+#define SK_CALL_CROWD 2           // ... unless this many others are already on their way to it
+#define SK_CAMP_TICS (35 * 35)    // a Tactician waits this long at a door it has laid
+#define SK_CAMP_MOVE (35 * 12)    // and goes to another once this long has passed and the team's focus is far off
+#define SK_CAMP_FAR 1800
+#define SK_DOOR_NEAR 200          // a door is chosen this far from the focus at least (not on top of the hider) ...
+#define SK_DOOR_FAR 1600          // ... and no further
+#define SK_DOOR_BEST 500          // the best distance from the focus
+#define SK_DOOR_NOWALL 600           // a door with no wall on the waiting side (no tripbomb there)
+#define SK_JAMB_REACH 112.0         // the farthest from the door's cell a tripbomb's wall is looked for
+#define SK_DOT_OFF 160                // a radar dot this far from the nearest walk spot is off the walk data
+#define SK_JET_DROP 64                // a hider off the walk data at most this far below is flown after
+#define SK_DOT_SAME 200               // two readings of one dot (it reads up to 48 + d/16 off)
+#define SK_DOT_STUCK 3                // pings of one dot it walks round without getting nearer than SK_CONTACT_NEAR
+#define SK_OPEN_TICS 140              // the most it walks to get out from under a roof for the jetpack
+#define SK_NOFLY_SHORT 120            // a look-jet down this far short of its dot found no way in
+#define SK_NOFLY_NEAR 300             // and dots this near that one are not flown at again
+#define SK_CAMP_BACK 192          // the Tactician waits this far behind the door on its side
+#define SK_CUT_TICS (35 * 15)     // a chaser cutting a hider off waits at its door this long
+#define SK_TACT_FIGHT 512         // a Tactician at (or on its way to) a camp door fights a hider this near (|x| + |y|)
+#define SK_CHASE_NEAR 600         // a chaser counts as on a call-out's hider when it saw him this near the call
+#define SK_LOOK_EVERY (35 * 20)   // Scouter: a look flight for height at most this often (20 to 30 s) ...
+#define SK_LOOK_FUEL 70           // ... with this much fuel ...
+#define SK_LOOK_ROOM 256          // ... and this much room over its head
+#define SK_LOOK_AHEAD 256         // ... toward a point this far ahead of it
+
+// skRo: per seeker, the role's state (one table: a library has 128 map variables, acc "Too many map variables")
+#define RO_PING 0                 // Scouter: the radar's next ping
+#define RO_KX 1                   // the dot it goes for (map units) ...
+#define RO_KY 2
+#define RO_KT 3                   // ... and the ping that showed it (0 none)
+#define RO_KNEAR 4                // pings in a row it has stood near that dot without seeing him
+#define RO_FX 5                   // Scouter: where it is flushing (a dot, else the place it searches), for the Tactician
+#define RO_FY 6
+#define RO_FT 7
+#define RO_JET 8                  // the jetpack: 0 off, 1 hop, 2 off the ground, 3 flying, 4 falling, 5 standing to refuel, 6 walking to refuel
+#define RO_JT 9                   // since when (the phase), and since when it rose (RO_JT0)
+#define RO_JX 10                  // where it flies to (map units); RO_JZ SK_JET_UNKNOWN: up to look
+#define RO_JY 11
+#define RO_JZ 12
+#define RO_JZ0 13                 // the height it rose from
+#define RO_TRK 14                 // the hider its dart hit + 1, and until when he is on its radar
+#define RO_TRKT 15
+#define RO_CAMP 16                // Tactician: the step at its door (0 none)
+#define RO_CT 17                  // since when; with RO_CAMP 0: no door chosen before this tic
+#define RO_DOOR 18
+#define RO_SIDE 19                // 0: it waits on the door's side a, 1: side b
+#define RO_AMMO 20                // the tripbombs it had on the walls before it pressed the ability
+#define RO_PX 21                  // where it stood a tic ago (map units), to tell that a wall stops it
+#define RO_PY 22
+#define RO_STILL 23
+#define RO_CAMPT 24               // when it began to wait
+#define RO_LASTDOOR 25
+#define RO_TRIES 26
+#define RO_CALLN 27               // call-outs heard up to this one
+#define RO_CALLE 28               // the one it is about to go to, -1 none
+#define RO_CALLAT 29
+#define RO_CALLX 30               // the place of the call-out it goes to, and when it set off
+#define RO_CALLY 31
+#define RO_CONVT 32
+#define RO_LASTCALL 33            // Scouter: when it last called out a dot
+#define RO_FC 34                  // Scouter: 1 when its focus is a radar dot, 0 when it is only where it searches
+#define RO_DX 35                  // Scouter: the last dot it read
+#define RO_DY 36
+#define RO_OPEN 37                // Scouter: 1 while it walks out from under a roof to jet
+#define RO_OPENT 38
+#define RO_NFX 39                 // Scouter: a dot it flew at and came down short of (0, 0: none)
+#define RO_NFY 40
+#define RO_CUT 41                 // a chaser cutting off at a door (SK_MODE_CAMP without the traps): 1
+#define RO_LOOKT 42               // Scouter: no look flight for height before this tic
+#define RO_HUNT 43                // the hider the team knows of that it joined the hunt for + 1 (0 none) ...
+#define RO_HX 44                  // ... and, cutting him off, where he was when it picked its door
+#define RO_HY 45
+#define RO_HT 46                  // ... and when it picked it (a cutter keeps a door SK_HUNT_HOLD at least)
+#define RO_RF 47                  // Scouter: the JetFuel it stands still for (RO_JET 5), since when, and the spot it walks to (6)
+#define RO_RFT 48
+#define RO_RFS 49
+#define RO_JSX 50                 // where it last took off (map units), and when
+#define RO_JSY 51
+#define RO_JST 52
+#define RO_NFT 53                 // when a flight last failed (at RO_NFX / RO_NFY)
+#define RO_FIELDS 54
+#define SK_JET_UNKNOWN 0x7FFFFFFF
+#define SK_JET_LOOKUP 0x7FFFFFFE      // RO_JZ of a look flight for height: straight up, a look round, and down
+#define SK_LOOK_RISE 256              // it rises this far (or to the ceiling) on a look flight
+
+int skRo[RO_FIELDS][SK_MAXP];
+#define SK_CL_T 0
+#define SK_CL_X 1
+#define SK_CL_Y 2
+#define SK_CL_Z 3
+#define SK_CL_WHO 4
+int skCall[6][SK_CALLS];          // the call-outs: tic, place (map units), who; [5][0]: how many so far, [5][1..5]: sk_focus
+
+function int sk_role (int p)
+{
+	int c = PlayerClass(p) - SK_SEEKER_CLASS;
+	if (c == 1) return SK_ROLE_SCOUT;
+	if (c == 5) return SK_ROLE_TACT;
+	return SK_ROLE_CHASE;
+}
+
+// A new life (from sk_reset).
+function void sk_role_reset (int p)
+{
+	int t = Timer();
+	skRo[RO_PING][p] = t + 10;
+	skRo[RO_KT][p] = 0; skRo[RO_KNEAR][p] = 0; skRo[RO_FT][p] = 0;
+	skRo[RO_JET][p] = 0; skRo[RO_TRK][p] = 0; skRo[RO_OPEN][p] = 0; skRo[RO_NFX][p] = 0; skRo[RO_NFY][p] = 0;
+	skRo[RO_CAMP][p] = 0; skRo[RO_CT][p] = 0; skRo[RO_LASTDOOR][p] = -1;
+	skRo[RO_CALLN][p] = skCall[5][0]; skRo[RO_CALLE][p] = -1; skRo[RO_CONVT][p] = 0; skRo[RO_LASTCALL][p] = 0;
+	skRo[RO_CUT][p] = 0; skRo[RO_LOOKT][p] = t + Random(35 * 10, 35 * 20);
+	skRo[RO_HUNT][p] = 0;
+	skRo[RO_JST][p] = 0; skRo[RO_NFT][p] = 0;
+}
+
+// ---- the hunt for a hider the team knows of (seek-sense.acs sk_join, sk_know_live)
+
+// Cutting hider h off or camping a door for him already: it does not join again.
+function int sk_hunt_busy (int p, int h)
+{
+	if (skRo[RO_CAMP][p]) if (skRo[RO_HUNT][p] == h + 1) return 1;
+	return 0;
+}
+
+function void sk_hunt_mark (int p, int h)
+{
+	skRo[RO_HUNT][p] = h + 1;
+	skRo[RO_CALLE][p] = -1;                  // a call-out it was about to answer is the same hunt
+}
+
+// Seeker bots after hider h nearer to (x, y) than seeker p (|x| + |y|); skQDist: the nearest one's player number, -1 none.
+function int sk_hunt_nearer (int p, int h, int x, int y)
+{
+	int n = 0, my = sk_abs((GetActorX(0) >> 16) - x) + sk_abs((GetActorY(0) >> 16) - y), bd = 0x7FFFFFFF;
+	skQDist = -1;
+	for (int k = 0; k < skBotN; k++)
+	{
+		int q = skBots[k];
+		if (q == p || skMode[q] != SK_MODE_CHASE || skFoe[q] != h) continue;
+		int tid = SK_BASE_TID + q;
+		if (GetActorProperty(tid, APROP_Health) <= 0) continue;
+		int d = sk_abs((GetActorX(tid) >> 16) - x) + sk_abs((GetActorY(tid) >> 16) - y);
+		if (d < my) n++;
+		if (d < bd) { bd = d; skQDist = q; }
+	}
+	return n;
+}
+
+// A chaser after hider h the team still knows of, out of its own sight: with SK_HUNT_DIRECT others nearer to him it
+// cuts him off at a door beyond him instead. Returns 1 when it sets off (SK_MODE_CAMP, cut 1).
+function int sk_hunt_cut (int p, int t, int h)
+{
+	int x = skKnow[KN_X][h], y = skKnow[KN_Y][h];
+	if (sk_vm_reaches(p, x, y, skKnow[KN_Z][h])) return 0;          // up on a ledge its class's move reaches: after him
+	if (sk_hunt_nearer(p, h, x, y) < SK_HUNT_DIRECT || skQDist < 0) return 0;
+	int w = SK_BASE_TID + skQDist;
+	if (!sk_camp_at(p, t, x, y, GetActorX(w) >> 16, GetActorY(w) >> 16, 1)) return 0;
+	skFoe[p] = -1;
+	skRo[RO_HUNT][p] = h + 1; skRo[RO_HX][p] = x; skRo[RO_HY][p] = y; skRo[RO_HT][p] = t;
+	if (skLog) Log(s:"SKHUNT ", d:t, s:" p", d:p, s:" cuts off p", d:h, s:" at ", d:x, s:" ", d:y, s:" nearest chaser p", d:skQDist);
+	return 1;
+}
+
+// In a chase, the hider it knows of is up where neither the walk data nor its class's move goes (or its move failed
+// there twice): it does not stand below staring up at him. After SK_BELOW_TICS it holds a door beyond him as a cutter
+// does (sk_camp_at). Returns 1 when it leaves the chase to guard the door.
+function int sk_below_hold (int p, int t, int h)
+{
+	if ((t + p) % 7) return 0;                 // a look every 7 tics (the walk data and passive checks are not cheap)
+	int zx = skSaw[SK_SAW_X][p] >> 16, zy = skSaw[SK_SAW_Y][p] >> 16, zz = skSaw[SK_SAW_Z][p] >> 16;
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16;
+	int below = 0;
+	if (zz - (GetActorZ(0) >> 16) > SK_VM_RISE)
+		if (t - skSaw[SK_SAW_K][p] <= SK_VM_SEEN)
+			if (sk_abs(zx - x) + sk_abs(zy - y) < SK_VM_NEAR)
+				if (!sk_vm_reaches(p, zx, zy, zz)) below = 1;
+	if (below)
+	{
+		// a walk route up there: the walker takes it
+		int s = sk_spot_at(zx, zy, zz);
+		if (s >= 0)
+			if (sk_abs(sk_sx(s) - zx) + sk_abs(sk_sy(s) - zy) < 128)
+				if (sk_abs(sk_sz(s) - zz) < 32) below = 0;
+	}
+	if (!below) { skAb[AB_BELOW][p] = 0; return 0; }
+	if (!skAb[AB_BELOW][p]) skAb[AB_BELOW][p] = t;
+	if (t - skAb[AB_BELOW][p] < SK_BELOW_TICS) return 0;
+	skAb[AB_BELOW][p] = 0;
+	if (sk_camp_at(p, t, zx, zy, x, y, 1) != 1) return 0;
+	skFoe[p] = -1;
+	skRo[RO_HUNT][p] = h + 1; skRo[RO_HX][p] = zx; skRo[RO_HY][p] = zy; skRo[RO_HT][p] = t;
+	if (skLog) Log(s:"SKBELOW ", d:t, s:" p", d:p, s:" holds a door for p", d:h, s:" up at ", d:zx, s:" ", d:zy, s:" ", d:zz);
+	return 1;
+}
+
+// Once a second, a chaser cutting off a hider the team still knows of picks again: back to the chase when fewer than
+// SK_HUNT_DIRECT chasers are nearer to him than it now, another door once he has moved SK_HUNT_MOVED from where it
+// picked this one. 1 when it is no longer at this door.
+function int sk_hunt_repick (int p, int t)
+{
+	int h = skRo[RO_HUNT][p] - 1;
+	if (h < 0 || !skRo[RO_CUT][p] || ((t + p) % 35) != 0) return 0;
+	if (!sk_know_live(h, t)) return 0;
+	int x = skKnow[KN_X][h], y = skKnow[KN_Y][h];
+	// a door is kept SK_HUNT_HOLD unless he has gone far from where it was picked: a running hider moves SK_HUNT_MOVED
+	// in about a second, and a pick each second sent 8 seekers to 34-47 doors a round (2026-12-11, DEATHROW)
+	int moved = sk_abs(x - skRo[RO_HX][p]) + sk_abs(y - skRo[RO_HY][p]);
+	if (t - skRo[RO_HT][p] < SK_HUNT_HOLD) if (moved < SK_HUNT_FAR) return 0;
+	if (sk_hunt_nearer(p, h, x, y) < SK_HUNT_DIRECT)
+	{
+		if (skLog) Log(s:"SKHUNT ", d:t, s:" p", d:p, s:" chases p", d:h, s:" again at ", d:x, s:" ", d:y);
+		sk_stop(p);
+		skRo[RO_CAMP][p] = 0; skRo[RO_CUT][p] = 0;
+		skFoe[p] = h; skFoeT[p] = t;
+		skMode[p] = SK_MODE_CHASE;
+		skRePlan[p] = 0;
+		sk_fight_begin(p, t);
+		return 1;
+	}
+	if (moved < SK_HUNT_MOVED) return 0;
+	int w = SK_BASE_TID + skQDist;
+	if (skQDist < 0) return 0;
+	int door = skRo[RO_DOOR][p];
+	skRo[RO_HX][p] = x; skRo[RO_HY][p] = y; skRo[RO_HT][p] = t;
+	if (sk_camp_at(p, t, x, y, GetActorX(w) >> 16, GetActorY(w) >> 16, 1) != 1) return 0;    // 2: the same door, its walk goes on
+	if (skLog) Log(s:"SKHUNT ", d:t, s:" p", d:p, s:" new door for p", d:h, s:" at ", d:x, s:" ", d:y, s:" was door ", d:door - skMap[skM * SK_MF + SK_M_DOOR0]);
+	return 1;
+}
+
+// ---- call-outs
+
+function void sk_call (int p, int x, int y, int z, int t)
+{
+	int i = skCall[5][0] % SK_CALLS;
+	skCall[SK_CL_T][i] = t; skCall[SK_CL_X][i] = x; skCall[SK_CL_Y][i] = y; skCall[SK_CL_Z][i] = z; skCall[SK_CL_WHO][i] = p;
+	skCall[5][0]++;
+	if (skLog) Log(s:"SKCALL ", d:t, s:" p", d:p, s:" at ", d:x, s:" ", d:y, s:" ", d:z);
+}
+
+// A chaser hears the call-outs: it comes to one in reach that not SK_CALL_CROWD others are already going to, a
+// moment later (a person takes in what was said and turns). 1 when it has set off this tic.
+function int sk_listen (int p, int t)
+{
+	if (skNoticeWho[p] >= 0) return 0;                  // about to turn on a hider (its own sight, or the team's)
+	if (skRo[RO_CAMP][p]) { skRo[RO_CAMP][p] = 0; skRo[RO_CUT][p] = 0; }       // back from a cut-off (or a chase from it)
+	int i = skRo[RO_CALLE][p];
+	if (i >= 0)
+	{
+		if (t < skRo[RO_CALLAT][p]) return 0;
+		skRo[RO_CALLE][p] = -1;
+		int fuzz = 64;
+		skRo[RO_CONVT][p] = t;
+		sk_around_begin(p, t, skRo[RO_CALLX][p] + Random(-fuzz, fuzz), skRo[RO_CALLY][p] + Random(-fuzz, fuzz), skCall[SK_CL_Z][i], Random(8, 12), 3);
+		if (skLog) Log(s:"SKCONVERGE ", d:t, s:" p", d:p, s:" to ", d:skRo[RO_CALLX][p], s:" ", d:skRo[RO_CALLY][p], s:" called by p", d:skCall[SK_CL_WHO][i]);
+		return 1;
+	}
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16;
+	while (skRo[RO_CALLN][p] < skCall[5][0])
+	{
+		int n = skRo[RO_CALLN][p]++;
+		if (skCall[5][0] - n > SK_CALLS) continue;
+		i = n % SK_CALLS;
+		if (skCall[SK_CL_WHO][i] == p || t - skCall[SK_CL_T][i] > 35) continue;
+		int cx = skCall[SK_CL_X][i], cy = skCall[SK_CL_Y][i];
+		if (sk_abs(cx - x) + sk_abs(cy - y) > SK_CALL_REACH) continue;
+		if (skMode[p] == SK_MODE_AROUND)
+			if (sk_abs(cx - skAr[SK_AR_X][p]) + sk_abs(cy - skAr[SK_AR_Y][p]) < 500) continue;
+		int going = 0;
+		for (int k = 0; k < skBotN; k++)
+		{
+			int q = skBots[k];
+			if (q == p) continue;
+			// on him already: chasing a hider it saw near the call (they did not count before, and every chaser in
+			// reach came the same way, causing congestion at the hologram ring)
+			if (skMode[q] == SK_MODE_CHASE)
+			{
+				if (sk_abs((skSaw[SK_SAW_X][q] >> 16) - cx) + sk_abs((skSaw[SK_SAW_Y][q] >> 16) - cy) < SK_CHASE_NEAR) going++;
+				continue;
+			}
+			if (skRo[RO_CONVT][q] < t - 35 * 12) continue;
+			if (sk_abs(skRo[RO_CALLX][q] - cx) + sk_abs(skRo[RO_CALLY][q] - cy) < 600) going++;
+		}
+		// SK_CALL_CROWD are on their way. This one covers an exit instead.
+		// (a seeker whose class's move reaches him up on a ledge comes on: sk_vm_reaches)
+		if (going >= SK_CALL_CROWD)
+			if (!sk_vm_reaches(p, cx, cy, skCall[SK_CL_Z][i]))
+			{
+				if (sk_cutoff(p, t, i)) return 1;
+				continue;
+			}
+		skRo[RO_CALLE][p] = i; skRo[RO_CALLAT][p] = t + Random(20, 50);
+		skRo[RO_CALLX][p] = cx; skRo[RO_CALLY][p] = cy; skRo[RO_CONVT][p] = t;
+		return 0;
+	}
+	return 0;
+}
+
+// ---- the Scouter
+
+// One ping of the radar, as radarSetup draws it: the nearest dot, read SK_RADAR_FUZZ off, goes to RO_KX / RO_KY.
+// The hider's number is only written to the log, for the tests.
+// A Scouter bot's radar showed hider h at its last ping (seek-sense.acs sk_know_live: then vanished or not, he is known)
+function int sk_radar_shows (int h, int t)
+{
+	if (skKnow[KN_RT][h] <= 0) return 0;
+	return t - skKnow[KN_RT][h] <= SK_RADAR_TICS;
+}
+
+// The radar pings on while a Scouter bot chases or cuts off (the game's radar runs whatever its Scouter does): only the
+// team's sightings, the dot is not walked to.
+function void sk_radar_busy (int p, int t)
+{
+	if (sk_role(p) != SK_ROLE_SCOUT || t < skRo[RO_PING][p]) return;
+	skRo[RO_PING][p] = t + SK_RADAR_TICS;
+	int mx = GetActorX(0), my = GetActorY(0);
+	for (int i = 0; i < skHidN; i++)
+	{
+		int h = skHid[i], tid = SK_BASE_TID + h;
+		if (GetActorProperty(tid, APROP_Health) <= 0) continue;
+		if ((VectorLength(GetActorX(tid) - mx, GetActorY(tid) - my) >> 16) < SK_RADAR_RANGE) sk_radar_sight(p, h, t);
+	}
+}
+
+function void sk_radar (int p, int t)
+{
+	if (t < skRo[RO_PING][p]) return;
+	skRo[RO_PING][p] = t + SK_RADAR_TICS;
+	int mx = GetActorX(0), my = GetActorY(0);
+	int n = 0, best = -1, bd = 0x7FFFFFFF, bx = 0, by = 0;
+	for (int i = 0; i < skHidN; i++)
+	{
+		int h = skHid[i], tid = SK_BASE_TID + h;
+		if (GetActorProperty(tid, APROP_Health) <= 0) continue;
+		int dx = GetActorX(tid) - mx, dy = GetActorY(tid) - my;
+		int d = VectorLength(dx, dy) >> 16;
+		// in range as the game's radar draws it (radarSetup: fixedDistance >> 20 <= 48, flat; FUNCTION.acs): a team sighting
+		if (d < SK_RADAR_RANGE) sk_radar_sight(p, h, t);
+		int tracked = 0;
+		if (skRo[RO_TRK][p] == h + 1)
+			if (t < skRo[RO_TRKT][p]) tracked = 1;
+		if (d > SK_RADAR_RANGE)
+		{
+			if (!tracked) continue;
+			dx = FixedMul(dx, FixedDiv(SK_RADAR_RANGE, d));          // on the rim, in his direction
+			dy = FixedMul(dy, FixedDiv(SK_RADAR_RANGE, d));
+			d = SK_RADAR_RANGE + 1;
+		}
+		n++;
+		if (d < bd) { bd = d; best = h; bx = dx; by = dy; }
+	}
+	if (best < 0)
+	{
+		skRo[RO_KT][p] = 0;
+		if (skTgt[p] >= 0)
+		{
+			int s = sk_prep(skTgt[p]);
+			skRo[RO_FX][p] = sk_sx(s); skRo[RO_FY][p] = sk_sy(s); skRo[RO_FT][p] = t; skRo[RO_FC][p] = 0;
+		}
+		return;
+	}
+	int fuzz = SK_RADAR_FUZZ + bd / 16;
+	int kx = ((mx + bx) >> 16) + Random(-fuzz, fuzz), ky = ((my + by) >> 16) + Random(-fuzz, fuzz);
+	skRo[RO_KX][p] = kx; skRo[RO_KY][p] = ky; skRo[RO_KT][p] = t;
+	skRo[RO_FX][p] = kx; skRo[RO_FY][p] = ky; skRo[RO_FT][p] = t; skRo[RO_FC][p] = 1;
+	if (skLog) Log(s:"SKRADAR ", d:t, s:" p", d:p, s:" dots ", d:n, s:" nearest ", d:bd, s:" (p", d:best, s:") read at ", d:kx, s:" ", d:ky);
+	// the team is told: a new dot, or the same one 10 s on
+	if (t - skRo[RO_LASTCALL][p] > 35 * 10 || bd > SK_RADAR_RANGE)
+	{
+		skRo[RO_LASTCALL][p] = t;
+		sk_call(p, kx, ky, GetActorZ(0) >> 16, t);
+	}
+}
+
+// Searching or looking round: the radar, and a dot to go to. 1 when the role steers this tic (the jetpack is on).
+function int sk_scout (int p, int t)
+{
+	sk_radar(p, t);
+	if (skRo[RO_JET][p]) return 1;
+	if (skRo[RO_OPEN][p])
+	{
+		if (skWalkEnd[p] == 3 || t - skRo[RO_OPENT][p] > SK_OPEN_TICS) { skRo[RO_OPEN][p] = 0; return 0; }
+		if (skWalk[p] && !skWalkEnd[p]) return 1;
+		skRo[RO_OPEN][p] = 0; skWalkEnd[p] = 0;
+		return sk_scout_jet(p, t, skRo[RO_DX][p], skRo[RO_DY][p]);
+	}
+	if (skRo[RO_KT][p] != t)
+	{
+		// Between radar pings, gain height to look over walls. Respect fuel and repeated flight limits.
+		if (skMode[p] == SK_MODE_SEARCH)
+			if (t >= skRo[RO_LOOKT][p]) return sk_scout_look(p, t);
+		return 0;
+	}
+	int kx = skRo[RO_KX][p], ky = skRo[RO_KY][p];
+	int dd = sk_abs(kx - (GetActorX(0) >> 16)) + sk_abs(ky - (GetActorY(0) >> 16));
+	// a dot off the walk data (a roof, a walled garden): its legs end at the data's spot nearest the dot
+	int ks = sk_spot_at(kx, ky, GetActorZ(0) >> 16), need = 2;
+	if (ks >= 0)
+		if (sk_abs(sk_sx(ks) - kx) + sk_abs(sk_sy(ks) - ky) > SK_DOT_OFF)
+		{
+			dd = sk_abs(sk_sx(ks) - (GetActorX(0) >> 16)) + sk_abs(sk_sy(ks) - (GetActorY(0) >> 16));
+			need = 1;                                          // nowhere to walk on to: no second look
+		}
+	// the same dot as last ping (it reads a little off each time), still out of reach: its legs do not get it there
+	int same = sk_abs(kx - skRo[RO_DX][p]) + sk_abs(ky - skRo[RO_DY][p]) < SK_DOT_SAME;
+	skRo[RO_DX][p] = kx; skRo[RO_DY][p] = ky;
+	if (dd > SK_CONTACT_NEAR)
+	{
+		if (!same) skRo[RO_KNEAR][p] = 0;
+		else skRo[RO_KNEAR][p]++;
+		if (skRo[RO_KNEAR][p] >= SK_DOT_STUCK) return sk_scout_jet(p, t, kx, ky);
+		// already looking round that dot
+		if (skMode[p] == SK_MODE_AROUND)
+			if (sk_abs(kx - skAr[SK_AR_X][p]) + sk_abs(ky - skAr[SK_AR_Y][p]) < 150) return 0;
+		if (skLog) Log(s:"SKCONTACT ", d:t, s:" p", d:p, s:" goes to ", d:kx, s:" ", d:ky, s:" from ", d:dd);
+		sk_around_begin(p, t, kx, ky, GetActorZ(0) >> 16, Random(4, 6), 4);
+		return 0;
+	}
+	// as near the dot as it walks, nobody in sight: he is up there or behind a wall. Twice in a row (once for a dot
+	// off the walk data): up with the jetpack.
+	if (!same) skRo[RO_KNEAR][p] = 0;
+	skRo[RO_KNEAR][p]++;
+	if (skRo[RO_KNEAR][p] < need) return 0;
+	return sk_scout_jet(p, t, kx, ky);
+}
+
+// A look flight for height: straight up SK_LOOK_RISE (or to the ceiling) where there is room, the view sweeping round,
+// then down. Tried once a second until there is room and fuel; after one, not for 20 to 30 s. 1 when the jetpack is on.
+function int sk_scout_look (int p, int t)
+{
+	skRo[RO_LOOKT][p] = t + 35;
+	if (CheckInventory("JetFuel") < SK_LOOK_FUEL) return 0;
+	if (GetActorCeilingZ(0) - GetActorZ(0) < SK_LOOK_ROOM << 16) return 0;
+	int a = skViewAng[p];
+	if (!sk_jet_begin(p, t, (GetActorX(0) + SK_LOOK_AHEAD * cos(a)) >> 16, (GetActorY(0) + SK_LOOK_AHEAD * sin(a)) >> 16, SK_JET_LOOKUP)) return 0;
+	skRo[RO_LOOKT][p] = t + Random(SK_LOOK_EVERY, SK_LOOK_EVERY * 3 / 2);
+	return 1;
+}
+
+// Up to look over a dot it cannot reach on foot. 1 when the jetpack is on.
+function int sk_scout_jet (int p, int t, int kx, int ky)
+{
+	skRo[RO_KNEAR][p] = 0;
+	if (skRo[RO_NFX][p] | skRo[RO_NFY][p])
+		if (sk_abs(kx - skRo[RO_NFX][p]) + sk_abs(ky - skRo[RO_NFY][p]) < SK_NOFLY_NEAR) return 0;
+	if (sk_jet_begin(p, t, kx, ky, SK_JET_UNKNOWN)) return 1;
+	int room = (GetActorCeilingZ(0) - GetActorZ(0)) >> 16;
+	if (skLog) Log(s:"SKJETNO ", d:t, s:" p", d:p, s:" fuel ", d:CheckInventory("JetFuel"), s:" room ", d:room,
+		s:" off floor ", d:(GetActorZ(0) - GetActorFloorZ(0)) >> 16);
+	if (room >= SK_JET_HEADROOM || CheckInventory("JetFuel") < SK_JET_FUEL) return 0;   // only the roof was in the way
+	// under a roof or an arch: out into the open first, the nearest walk spot round it with room over it
+	int s = sk_open_spot(kx, ky);
+	if (s < 0) return 0;
+	if (!sk_go(p, s)) return 0;
+	skRo[RO_OPEN][p] = 1; skRo[RO_OPENT][p] = t; skRo[RO_DX][p] = kx; skRo[RO_DY][p] = ky;
+	if (skLog) Log(s:"SKJETOPEN ", d:t, s:" p", d:p, s:" to ", d:sk_sx(s), s:" ", d:sk_sy(s), s:" ", d:sk_sz(s));
+	return 1;
+}
+
+// The walk spot nearest the dot among those round the bot (8 ways, 96 and 192 out) with SK_JET_HEADROOM of room over
+// it, asked of the engine with the sight probe stood on each. -1 when there is none.
+function int sk_open_spot (int kx, int ky)
+{
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16, z = GetActorZ(0) >> 16;
+	int best = -1, bd = 0x7FFFFFFF, last = -1;
+	if (!ThingCount(T_NONE, SK_PROBE_TID)) SpawnForced("MapSpot", 0, 0, 0, SK_PROBE_TID, 0);
+	for (int r = 96; r <= 192; r += 96)
+		for (int k = 0; k < 8; k++)
+		{
+			int a = k * 0.125;
+			int s = sk_spot_at(x + (r * cos(a) >> 16), y + (r * sin(a) >> 16), z);
+			if (s < 0 || s == last) continue;
+			last = s;
+			SetActorPosition(SK_PROBE_TID, sk_sx(s) << 16, sk_sy(s) << 16, (sk_sz(s) + 1) << 16, 0);
+			if (GetActorCeilingZ(SK_PROBE_TID) - (sk_sz(s) << 16) < (SK_JET_HEADROOM + 16) << 16) continue;   // a spot reads a few units off the floor
+			int d = sk_abs(sk_sx(s) - kx) + sk_abs(sk_sy(s) - ky);
+			if (d < bd) { bd = d; best = s; }
+		}
+	return best;
+}
+
+// The tracker dart (the Scouter's second ability) is worth throwing at a hider in sight, near, in its aim.
+function int sk_scout_dart (int p, int t, int d)
+{
+	if (d > SK_DART_RANGE) return 0;
+	if (sk_abs(sk_adiff(skQAng, skViewAng[p])) > SK_DART_AIM) return 0;
+	return 1;
+}
+
+// The dart was thrown at the hider it is after. The game tells the Scouter "Tracker attached" when it hits; the
+// bot takes a throw in its aim for a hit.
+function void sk_scout_tracked (int p, int t)
+{
+	skRo[RO_TRK][p] = skFoe[p] + 1;
+	skRo[RO_TRKT][p] = t + SK_TRACK_TICS;
+	if (skLog) Log(s:"SKTRACK ", d:t, s:" p", d:p, s:" darts p", d:skFoe[p]);
+}
+
+// ---- the jetpack (src/acs/RADAR.acs jetpackSetup: a fresh press of jump more than 24 over the floor starts it;
+// held, the player flies up 3 units a tic, p_user.cpp:3083; let go, he falls)
+
+function int sk_jet_on (int p) { return skRo[RO_JET][p] != 0; }
+
+// Off a high place (seek-ability.acs sk_vm_down, AB_DS 3-4) the way down comes before a refuel: a refuel walk asks the
+// walker, which takes a seeker on a sill for the room under it, and the way down waited on it (cut-1 2026-12-12: a
+// Scouter came down in a refuel walk and its way down stayed set, unended, 140 tics). A refuel walk or stand ends; 1 while the jet flies.
+function int sk_jet_down (int p)
+{
+	if (skRo[RO_JET][p] >= 5) skRo[RO_JET][p] = 0;
+	return skRo[RO_JET][p] != 0;
+}
+
+// Off the walk data and stood SK_OFF_LOOK tics (seek-ability.acs): no stand to refuel there (fin3-w2 2026-12-11: a Scouter
+// that landed on the yard ledge with 7 fuel stood about 100 tics refuelling); a refuel stand or walk ends, and the jet
+// waits until the bot has moved (sk_off_back steers it). 0 then; 1 while it may fly, and while it is up.
+function int sk_jet_may (int p)
+{
+	if (!skAb[AB_OFFT][p]) return 1;
+	if ((skAb[AB_OFFS][p] >> 16) < SK_OFF_LOOK) return 1;
+	if (skRo[RO_JET][p] >= 5) skRo[RO_JET][p] = 0;
+	return skRo[RO_JET][p] != 0;
+}
+
+// The JetFuel a flight from here to (x, y, z) takes, its spare in: the hop, then the climb (3 a tic) or the way across,
+// whichever is longer (a look flight only climbs: it comes down wherever it is when high enough). More than a full pack
+// (100) when the flight would outlast SK_JET_TICS: one it cannot finish.
+function int sk_jet_need (int x, int y, int z)
+{
+	int z0 = GetActorZ(0) >> 16, rise = SK_JET_LOOK, flat = 0;
+	if (z == SK_JET_LOOKUP) rise = sk_min(SK_LOOK_RISE, ((GetActorCeilingZ(0) >> 16) - z0) - 72);
+	else if (z != SK_JET_UNKNOWN)
+	{
+		flat = VectorLength((x << 16) - GetActorX(0), (y << 16) - GetActorY(0)) >> 16;
+		rise = z + 8 - z0;
+	}
+	int tics = sk_max(rise / 3, flat / SK_JET_ACROSS);
+	if (tics > SK_JET_TICS) return 101;
+	return sk_min(100, (SK_JET_HOP + tics) / 2 + SK_JET_SPARE);
+}
+
+// Up and to (x, y), landing at z (SK_JET_UNKNOWN: up to look for somebody there). 0 when it cannot. Short of JetFuel for
+// the whole flight it stands still to refuel first (RO_JET 5), out of a doorway and out of his sight (6: walking there).
+// Is (x, y, z) a place it walks to: no higher than its feet (+ 24), within SK_JET_WALKTO, with the floor every 32 units
+// between within 24 of its own? On a ledge the walk data does not cover (DEATHROW's yard ledge), a hider beside it
+// counted as off the walk data and was flown after, a hop that landed by him and another that did not lift every
+// 15 s for a whole round (olj3-3, 2026-12-11). The floor is the sector's (GetSectorFloorZ, tag 0): a 3D floor is not
+// seen, and over one it reads the floor below for both.
+function int sk_jet_level (int x0, int y0, int x, int y, int z)
+{
+	int f0 = GetSectorFloorZ(0, x0, y0) >> 16;
+	if (z > f0 + 24) return 0;
+	int d = sk_abs(x - x0) + sk_abs(y - y0);
+	if (d > SK_JET_WALKTO) return 0;
+	int n = d / 32 + 1;
+	for (int i = 1; i <= n; i++)
+		if (sk_abs((GetSectorFloorZ(0, x0 + (x - x0) * i / n, y0 + (y - y0) * i / n) >> 16) - f0) > 24) return 0;
+	return 1;
+}
+
+function int sk_jet_begin (int p, int t, int x, int y, int z)
+{
+	if (PlayerClass(p) - SK_SEEKER_CLASS != 1 || skRo[RO_JET][p]) return 0;
+	if (GetActorCeilingZ(0) - GetActorZ(0) < SK_JET_HEADROOM << 16) return 0;
+	if (GetActorZ(0) - GetActorFloorZ(0) > 2.0) return 0;
+	int x0 = GetActorX(0) >> 16, y0 = GetActorY(0) >> 16;
+	if (z != SK_JET_LOOKUP) if (z != SK_JET_UNKNOWN) if (sk_jet_level(x0, y0, x, y, z)) return 0;
+	// not twice from one spot within SK_JET_RETRY, nor at once again at a place a flight failed at (the other class
+	// moves' rule, seek-ability.acs sk_vm_end)
+	if (skRo[RO_JST][p])
+		if (t - skRo[RO_JST][p] < SK_JET_RETRY)
+			if (sk_abs(x0 - skRo[RO_JSX][p]) + sk_abs(y0 - skRo[RO_JSY][p]) < SK_JET_SPOT) return 0;
+	if (z != SK_JET_LOOKUP)
+		if (skRo[RO_NFT][p])
+			if (t - skRo[RO_NFT][p] < SK_JET_RETRY)
+				if (sk_abs(x - skRo[RO_NFX][p]) + sk_abs(y - skRo[RO_NFY][p]) < SK_NOFLY_NEAR) return 0;
+	int need = sk_jet_need(x, y, z);
+	if (need > 100)                            // too far for one flight: the legs first
+	{
+		if (skLog) if ((t % 35) == 0) Log(s:"SKJETFAR ", d:t, s:" p", d:p, s:" at ", d:x0, s:" ", d:y0, s:" to ", d:x, s:" ", d:y, s:" ", d:z);
+		return 0;
+	}
+	sk_stop(p);
+	skRo[RO_JX][p] = x; skRo[RO_JY][p] = y; skRo[RO_JZ][p] = z; skRo[RO_RF][p] = need;
+	if (CheckInventory("JetFuel") < need)
+	{
+		skRo[RO_JET][p] = 5; skRo[RO_RFT][p] = t;
+		int s = sk_refuel_spot(p);
+		if (s >= 0)
+			if (sk_go(p, s)) { skRo[RO_JET][p] = 6; skRo[RO_RFS][p] = s; }
+		if (skLog) Log(s:"SKJETFUEL ", d:t, s:" p", d:p, s:" at ", d:x0, s:" ", d:y0, s:" fuel ", d:CheckInventory("JetFuel"), s:" need ", d:need,
+			s:" to ", d:x, s:" ", d:y, s:" ", d:z, s:" walks ", d:skRo[RO_JET][p] == 6);
+		return 1;
+	}
+	sk_jet_go(p, t);
+	return 1;
+}
+
+// The flight to RO_JX..RO_JZ starts here: the hop.
+function void sk_jet_go (int p, int t)
+{
+	skRo[RO_JET][p] = 1; skRo[RO_JT][p] = t; skRo[RO_JZ0][p] = GetActorZ(0) >> 16;
+	skRo[RO_JSX][p] = GetActorX(0) >> 16; skRo[RO_JSY][p] = GetActorY(0) >> 16; skRo[RO_JST][p] = t;
+	sk_vm_from(p);                             // the way down from wherever it comes down (seek-ability.acs)
+	if (skLog) Log(s:"SKJET ", d:t, s:" p", d:p, s:" up from ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16,
+		s:" to ", d:skRo[RO_JX][p], s:" ", d:skRo[RO_JY][p], s:" ", d:skRo[RO_JZ][p], s:" fuel ", d:CheckInventory("JetFuel"), s:" need ", d:skRo[RO_RF][p]);
+}
+
+// A door's cells this near (x, y, z): a doorway, no place to stand.
+function int sk_in_door (int x, int y, int z)
+{
+	int d0 = skMap[skM * SK_MF + SK_M_DOOR0], dn = skMap[skM * SK_MF + SK_M_DOORS];
+	for (int i = d0; i < d0 + dn; i++)
+		for (int side = 0; side < 2; side++)
+			if (sk_abs(sk_dx(i, side) - x) + sk_abs(sk_dy(i, side) - y) < SK_REFUEL_DOOR)
+				if (sk_abs(sk_dz(i, side) - z) < 64) return 1;
+	return 0;
+}
+
+// Where to stand to refuel: here (-1), unless here is a doorway or in sight of the hider it chases; then the nearest walk
+// spot round it (8 ways, 96 and 192 out) that is neither, with room over it to fly. -1 too when there is none.
+function int sk_refuel_spot (int p)
+{
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16, z = GetActorZ(0) >> 16;
+	int h = 0;
+	if (skMode[p] == SK_MODE_CHASE)
+		if (skFoe[p] >= 0) h = SK_BASE_TID + skFoe[p];
+	int seen = 0;
+	if (h) seen = CheckSight(h, 0, 0);
+	if (!seen) if (!sk_in_door(x, y, z)) return -1;
+	int best = -1, bd = 0x7FFFFFFF, last = -1;
+	if (!ThingCount(T_NONE, SK_PROBE_TID)) SpawnForced("MapSpot", 0, 0, 0, SK_PROBE_TID, 0);
+	for (int r = 96; r <= 192; r += 96)
+		for (int k = 0; k < 8; k++)
+		{
+			int a = k * 0.125;
+			int s = sk_spot_at(x + (r * cos(a) >> 16), y + (r * sin(a) >> 16), z);
+			if (s < 0 || s == last) continue;
+			last = s;
+			int d = sk_abs(sk_sx(s) - x) + sk_abs(sk_sy(s) - y);
+			if (d >= bd) continue;
+			if (sk_in_door(sk_sx(s), sk_sy(s), sk_sz(s))) continue;
+			SetActorPosition(SK_PROBE_TID, sk_sx(s) << 16, sk_sy(s) << 16, (sk_sz(s) + 32) << 16, 0);
+			if (GetActorCeilingZ(SK_PROBE_TID) - (sk_sz(s) << 16) < (SK_JET_HEADROOM + 16) << 16) continue;
+			if (h) if (CheckSight(h, SK_PROBE_TID, 0)) continue;
+			bd = d; best = s;
+		}
+	return best;
+}
+
+function void sk_jet_end (int p, int t, str why)
+{
+	if (skLog) Log(s:"SKJETEND ", d:t, s:" p", d:p, s:" ", s:why, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:GetActorZ(0) >> 16,
+		s:" aimed ", d:skRo[RO_JZ][p], s:" after ", d:t - skRo[RO_JT][p], s:" fuel ", d:CheckInventory("JetFuel"));
+	// a flight that failed: not at that place again within SK_JET_RETRY
+	if (!StrICmp(why, "nolift") || !StrICmp(why, "nojet") || !StrICmp(why, "missed") || !StrICmp(why, "nofuel") || !StrICmp(why, "noroom"))
+	{
+		skRo[RO_NFX][p] = skRo[RO_JX][p]; skRo[RO_NFY][p] = skRo[RO_JY][p]; skRo[RO_NFT][p] = t;
+	}
+	skRo[RO_JET][p] = 0;
+}
+
+// In a chase: a hider it sees well above it off the walk data, or far off the walk data at any height, is flown
+// after. 1 while the jetpack steers (the chase leaves the legs to it). It aims at where it saw him last.
+function int sk_jet_chase (int p, int t, int seen, int d)
+{
+	if (skRo[RO_JET][p])
+	{
+		if (skSaw[SK_SAW_K][p] == t)                  // seen, or known to the team (seek-sense.acs sk_know_live)
+		{
+			skRo[RO_JX][p] = skSaw[SK_SAW_X][p] >> 16; skRo[RO_JY][p] = skSaw[SK_SAW_Y][p] >> 16;
+			skRo[RO_JZ][p] = skSaw[SK_SAW_Z][p] >> 16;
+		}
+		return 1;
+	}
+	// seen now, or seen up there a moment ago (he stepped back from the edge)
+	if (t - skSaw[SK_SAW_K][p] > SK_VM_SEEN || d > SK_JET_RANGE || PlayerClass(p) - SK_SEEKER_CLASS != 1) return 0;
+	int fz = skSaw[SK_SAW_Z][p] >> 16;
+	int fx = skSaw[SK_SAW_X][p] >> 16, fy = skSaw[SK_SAW_Y][p] >> 16;
+	int s = sk_spot_at(fx, fy, fz), away = SK_DOT_OFF + 1;
+	if (s >= 0)
+	{
+		away = sk_abs(sk_sx(s) - fx) + sk_abs(sk_sy(s) - fy);
+		// the walker goes there, unless it has walked a while with him above and near and is not up there yet (a
+		// long way round) so the Scouter takes flight.
+		if (sk_abs(sk_sz(s) - fz) < 32)
+			if (away < 128)
+				if (!sk_vm_above(p, t, fx, fy, fz)) return 0;
+	}
+	// well above it, or about level and far off the walk data: behind a wall it cannot walk round (far below
+	// him it would only fall to him)
+	int rise = fz - (GetActorZ(0) >> 16);
+	if (rise < SK_JET_RISE)
+	{
+		if (rise < -SK_JET_DROP) return 0;
+		if (away <= SK_DOT_OFF) return 0;
+	}
+	return sk_jet_begin(p, t, fx, fy, fz);
+}
+
+// One tic of flight: the keys (jump, forward along the view). The view turns to where it flies.
+function int sk_jet (int p, int t)
+{
+	int ph = skRo[RO_JET][p];
+	int z = GetActorZ(0), fl = GetActorFloorZ(0);
+	int tx = skRo[RO_JX][p] << 16, ty = skRo[RO_JY][p] << 16, tz = skRo[RO_JZ][p];
+	int dx = tx - GetActorX(0), dy = ty - GetActorY(0);
+	int dist = VectorLength(dx, dy) >> 16;
+	int yaw = VectorAngle(dx, dy);
+	if (tz == SK_JET_LOOKUP)
+	{
+		// a look round from up there: the view sweeps round once, a little down
+		if (skMode[p] != SK_MODE_CHASE) sk_view(p, (yaw + (t - skRo[RO_JT][p]) * 0.012) & 0xFFFF, 0.06, SK_TURN_FIGHT, SK_PITCH_MAX);
+	}
+	else if (skMode[p] != SK_MODE_CHASE) sk_view(p, yaw, -0.03, SK_TURN_FIGHT, SK_PITCH_MAX);
+	int keys = 0;
+	if (ph == 5)                                       // standing still for JetFuel (for where he is now, in a chase)
+	{
+		skRo[RO_RF][p] = sk_jet_need(skRo[RO_JX][p], skRo[RO_JY][p], tz);
+		if (skRo[RO_RF][p] > 100) { sk_jet_end(p, t, "far"); return 0; }
+		if (CheckInventory("JetFuel") >= skRo[RO_RF][p])
+		{
+			if (GetActorCeilingZ(0) - z < SK_JET_HEADROOM << 16) { sk_jet_end(p, t, "noroom"); return 0; }
+			sk_jet_go(p, t);
+			return 0;
+		}
+		if (t - skRo[RO_RFT][p] > SK_REFUEL_WAIT) { sk_jet_end(p, t, "nofuel"); return 0; }
+		if (skMode[p] == SK_MODE_CHASE)
+			if (t - skSaw[SK_SAW_K][p] > SK_REFUEL_LOST) { sk_jet_end(p, t, "lost"); return 0; }
+		return 0;
+	}
+	if (ph == 1)                                       // a jump off the ground
+	{
+		skRo[RO_JET][p] = 2;
+		return SK_K_JUMP;
+	}
+	if (ph == 2)                                       // let go, and press again once over 24 off the floor
+	{
+		if (z - fl > 26.0)
+		{
+			skRo[RO_JET][p] = 3; skRo[RO_JT][p] = t;
+			return SK_K_JUMP;
+		}
+		if (t - skRo[RO_JT][p] > 25) { sk_jet_end(p, t, "nolift"); return 0; }
+		return 0;
+	}
+	if (ph == 3)
+	{
+		int up = t - skRo[RO_JT][p];
+		if (up == 6)
+			if (GetActorVelZ(0) < 1.0)          // flying, it rises 3 a tic
+			{
+				// the pack did not lift it (in water a jump only swims): no second try at the same place
+				skRo[RO_NFX][p] = skRo[RO_JX][p]; skRo[RO_NFY][p] = skRo[RO_JY][p];
+				sk_jet_end(p, t, "nojet"); return 0;
+			}
+		int land = 0;
+		if (tz == SK_JET_LOOKUP)
+		{
+			if (z > (skRo[RO_JZ0][p] + SK_LOOK_RISE) << 16) land = 1;
+			if (GetActorCeilingZ(0) - z < 72.0) land = 1;          // its head at the ceiling (a body is 56 high)
+		}
+		else if (tz == SK_JET_UNKNOWN)
+		{
+			// looking: over something higher than where it rose, close to the dot, it comes down there
+			if (fl > (skRo[RO_JZ0][p] + 40) << 16)
+				if (dist < 120) land = 1;
+			if (dist < 48) land = 1;                          // over the dot: down into it (a walled garden, a pit)
+			if (z > (skRo[RO_JZ0][p] + SK_JET_LOOK) << 16) land = 1;
+		}
+		else if (dist < 48)
+		{
+			if (z >= (tz - 8) << 16) land = 1;
+		}
+		if (skLog) if (up % 10 == 0) Log(s:"SKJETAT ", d:t, s:" p", d:p, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:z >> 16, s:" fuel ", d:CheckInventory("JetFuel"));
+		if (!CheckInventory("JetFuel"))
+		{
+			if (skLog) Log(s:"SKJETDRY ", d:t, s:" p", d:p, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" ", d:z >> 16, s:" aimed ", d:tz, s:" after ", d:up);
+			land = 1;
+		}
+		if (up > SK_JET_TICS) land = 1;
+		if (CheckInventory("JetFuel") < SK_JET_LOW) land = 1;
+		if (land)
+		{
+			skRo[RO_JET][p] = 4; skRo[RO_JT][p] = t;
+			return 0;
+		}
+		keys = SK_K_JUMP;
+		if (tz != SK_JET_LOOKUP)
+			if (tz != SK_JET_UNKNOWN)
+				if (z > (tz + SK_JET_OVER) << 16) keys = 0;     // over the place: no higher, across it drops toward it
+		// forward once high enough, or when the way across takes longer than the climb (it goes about twice as fast
+		// across as up)
+		int go = dist > 32;
+		if (tz == SK_JET_LOOKUP) go = 0;
+		if (go)
+			if (tz != SK_JET_UNKNOWN)
+				if (z < (tz + 8) << 16)
+					if (dist < (((tz + 8) << 16) - z) >> 15) go = 0;
+		if (go)
+			if (sk_abs(sk_adiff(yaw, skViewAng[p])) < 0.08) keys |= 100;
+		return keys;
+	}
+	// falling: steer onto the place, then on the ground it is over
+	if (z - fl < 1.0 || t - skRo[RO_JT][p] > 105)
+	{
+		if (tz == SK_JET_LOOKUP)
+		{
+			if ((fl >> 16) > skRo[RO_JZ0][p] + 40) sk_jet_end(p, t, "lookhigh");     // came down on something higher
+			else sk_jet_end(p, t, "looked");
+		}
+		else if (tz != SK_JET_UNKNOWN)
+		{
+			if (sk_abs((z >> 16) - tz) < 24) sk_jet_end(p, t, "landed");
+			else sk_jet_end(p, t, "missed");
+		}
+		else if ((fl >> 16) > skRo[RO_JZ0][p] + 40) sk_jet_end(p, t, "lookedup");
+		else
+		{
+			// back down short of the dot: no way in by air from here (a low sky over walls); not tried again
+			if (dist > SK_NOFLY_SHORT) { skRo[RO_NFX][p] = skRo[RO_JX][p]; skRo[RO_NFY][p] = skRo[RO_JY][p]; }
+			sk_jet_end(p, t, "down");
+		}
+		return 0;
+	}
+	if (dist > 24)
+		if (tz < SK_JET_LOOKUP)
+			if (sk_abs(sk_adiff(yaw, skViewAng[p])) < 0.08) keys |= 60;
+	return keys;
+}
+
+// ---- the Tactician
+
+// The team's focus: where the nearest Scouter bot is flushing (its dot, else the place it searches), else the last
+// call-out of the past 20 s. 1 and skCall[5][SK_Q_X / SK_Q_Y] (SK_Q_S: 1 with the Scouter at SK_Q_SX / SK_Q_SY)
+// when there is one: kept in the call-out table's last row, a library having 128 map variables.
+#define SK_Q_X 1
+#define SK_Q_Y 2
+#define SK_Q_S 3
+#define SK_Q_SX 4
+#define SK_Q_SY 5
+#define SK_Q_C 6                  // 1: the focus is a contact (a radar dot or a call-out), not only a Scouter's search
+
+function int sk_focus (int p, int t)
+{
+	int best = -1, bd = 0x7FFFFFFF, x = GetActorX(0) >> 16, y = GetActorY(0) >> 16, k, q;
+	for (k = 0; k < skBotN; k++)
+	{
+		q = skBots[k];
+		if (sk_role(q) != SK_ROLE_SCOUT || skRo[RO_FT][q] < t - 35 * 6) continue;
+		if (GetActorProperty(SK_BASE_TID + q, APROP_Health) <= 0) continue;
+		int d = sk_abs(skRo[RO_FX][q] - x) + sk_abs(skRo[RO_FY][q] - y);
+		if (d < bd) { bd = d; best = q; }
+	}
+	if (best >= 0)
+	{
+		skCall[5][SK_Q_X] = skRo[RO_FX][best]; skCall[5][SK_Q_Y] = skRo[RO_FY][best];
+		skCall[5][SK_Q_C] = skRo[RO_FC][best];
+		skCall[5][SK_Q_S] = 1; skCall[5][SK_Q_SX] = GetActorX(SK_BASE_TID + best) >> 16; skCall[5][SK_Q_SY] = GetActorY(SK_BASE_TID + best) >> 16;
+		return 1;
+	}
+	skCall[5][SK_Q_S] = 0;
+	int n = skCall[5][0];
+	for (k = 1; k <= SK_CALLS && k <= n; k++)
+	{
+		int i = (n - k) % SK_CALLS;
+		if (t - skCall[SK_CL_T][i] > 35 * 20) break;
+		skCall[5][SK_Q_X] = skCall[SK_CL_X][i]; skCall[5][SK_Q_Y] = skCall[SK_CL_Y][i]; skCall[5][SK_Q_C] = 1;
+		return 1;
+	}
+	return 0;
+}
+
+// A door's parts (tools/seek-build.py skDoor)
+function int sk_dpl (int i, int side) { if (side) return (skDoor[i * 3] >> 16) & 0xFFFF; return skDoor[i * 3] & 0xFFFF; }
+function int sk_ddir (int i) { return (skDoor[i * 3 + 2] >> 8) & 7; }
+function int sk_dwall (int i) { return skDoor[i * 3 + 2] & 15; }
+// side 0: a's first cell; 1: the cell across from it on side b
+function int sk_dx (int i, int side)
+{
+	int x = ((skDoor[i * 3 + 1] >> 16) & 0xFFFF) + skX0;
+	if (!side) return x;
+	int d = sk_ddir(i);
+	if (d == 0) return x + 64;
+	if (d == 4) return x - 64;
+	return x;
+}
+function int sk_dy (int i, int side)
+{
+	int y = (skDoor[i * 3 + 1] & 0xFFFF) + skY0;
+	if (!side) return y;
+	int d = sk_ddir(i);
+	if (d == 2) return y + 64;
+	if (d == 6) return y - 64;
+	return y;
+}
+function int sk_dz (int i, int side)
+{
+	int z = ((skDoor[i * 3 + 2] >> 16) & 0xFFFF) - 32768;
+	if (side) z += (((skDoor[i * 3 + 2] >> 11) & 31) - 16) * 2;
+	return z;
+}
+
+// The side of door i away from the focus: the side a hider runs to, where the Tactician waits.
+function int sk_far_side (int i)
+{
+	if (sk_abs(sk_dx(i, 1) - skCall[5][SK_Q_X]) + sk_abs(sk_dy(i, 1) - skCall[5][SK_Q_Y]) > sk_abs(sk_dx(i, 0) - skCall[5][SK_Q_X]) + sk_abs(sk_dy(i, 0) - skCall[5][SK_Q_Y])) return 1;
+	return 0;
+}
+
+// The door to lay: near the focus but not on it, open this round, nobody else's, and from the Scouter beyond the
+// focus (a hider runs away from the Scouter); a door between two zones counts more (a way between sections).
+function int sk_pick_door (int p, int t)
+{
+	int d0 = skMap[skM * SK_MF + SK_M_DOOR0], dn = skMap[skM * SK_MF + SK_M_DOORS];
+	if (!dn || skPl[p] < 0) return -1;
+	sk_comps(sk_acomp(sk_parea(skPl[p])));
+	int x = GetActorX(0) >> 16, y = GetActorY(0) >> 16;
+	int sf = 0;
+	if (skCall[5][SK_Q_S]) sf = sk_abs(skCall[5][SK_Q_SX] - skCall[5][SK_Q_X]) + sk_abs(skCall[5][SK_Q_SY] - skCall[5][SK_Q_Y]);
+	int best = -1, bs = 0x7FFFFFFF, k;
+	for (int i = d0; i < d0 + dn; i++)
+	{
+		int mx = sk_dx(i, 0), my = sk_dy(i, 0);
+		int df = sk_abs(mx - skCall[5][SK_Q_X]) + sk_abs(my - skCall[5][SK_Q_Y]);
+		if (df < SK_DOOR_NEAR || df > SK_DOOR_FAR || i == skRo[RO_LASTDOOR][p]) continue;
+		int pa = sk_dpl(i, 0), pb = sk_dpl(i, 1);
+		if (!sk_area_open(sk_parea(pa))) continue;
+		if (!sk_area_open(sk_parea(pb))) continue;
+		int taken = 0;
+		for (k = 0; k < skBotN; k++)
+			if (skBots[k] != p)
+				if (skRo[RO_CAMP][skBots[k]])
+					if (skRo[RO_DOOR][skBots[k]] == i) taken = 1;
+		if (taken) continue;
+		int score = sk_abs(df - SK_DOOR_BEST) + (sk_abs(mx - x) + sk_abs(my - y)) / 3 + Random(0, 150);
+		if (skCall[5][SK_Q_S])
+		{
+			if (sk_abs(skCall[5][SK_Q_SX] - mx) + sk_abs(skCall[5][SK_Q_SY] - my) > sf) score -= 400;
+			else score += 300;
+		}
+		if (sk_azone(sk_parea(pa)) != sk_azone(sk_parea(pb))) score -= 300;
+		// the tripbomb goes on a wall of the side it waits on: a door with none there gets only a mine
+		if (!((sk_dwall(i) >> (sk_far_side(i) * 2)) & 3)) score += SK_DOOR_NOWALL;
+		if (score < bs) { bs = score; best = i; }
+	}
+	return best;
+}
+
+// Searching: a Tactician with a focus goes to lay a door. 1 when it has (the mode is now SK_MODE_CAMP).
+function int sk_tact (int p, int t)
+{
+	if (skRo[RO_CAMP][p]) { skRo[RO_CAMP][p] = 0; skRo[RO_CT][p] = t; }    // back from a chase: its door is free
+	if (t < skRo[RO_CT][p]) return 0;
+	skRo[RO_CT][p] = t + 35;                                  // asked once a second
+	if (!sk_focus(p, t)) return 0;
+	int i = sk_pick_door(p, t);
+	if (i < 0) return 0;
+	// it waits on the side away from the focus: the side a hider runs to
+	int side = sk_far_side(i);
+	int s = sk_spot_at(sk_dx(i, side), sk_dy(i, side), sk_dz(i, side));
+	if (!sk_go(p, s)) { skRo[RO_LASTDOOR][p] = i; return 0; }
+	skMode[p] = SK_MODE_CAMP;
+	skRo[RO_CAMP][p] = 1; skRo[RO_CT][p] = t; skRo[RO_DOOR][p] = i; skRo[RO_SIDE][p] = side; skRo[RO_TRIES][p] = 0;
+	skTgt[p] = -1;
+	if (skLog) Log(s:"SKCAMP ", d:t, s:" p", d:p, s:" door ", d:i - skMap[skM * SK_MF + SK_M_DOOR0], s:" at ", d:sk_dx(i, side), s:" ", d:sk_dy(i, side), s:" ", d:sk_dz(i, side),
+		s:" focus ", d:skCall[5][SK_Q_X], s:" ", d:skCall[5][SK_Q_Y], s:" scouter ", d:skCall[5][SK_Q_S]);
+	return 1;
+}
+
+// A door beyond a hider at (fx, fy) as seen from the seeker on him at (sx, sy), walked to: a chaser that comes third or
+// later to a call-out cuts him off there (cut 1, no traps, SK_CUT_TICS), a Tactician that sees a hider somebody already
+// chases camps it with its traps (cut 0). 1 when it has set off (the mode is now SK_MODE_CAMP).
+function int sk_camp_at (int p, int t, int fx, int fy, int sx, int sy, int cut)
+{
+	skCall[5][SK_Q_X] = fx; skCall[5][SK_Q_Y] = fy; skCall[5][SK_Q_C] = 1;
+	skCall[5][SK_Q_S] = 1; skCall[5][SK_Q_SX] = sx; skCall[5][SK_Q_SY] = sy;
+	int i = sk_pick_door(p, t);
+	if (i < 0) return 0;
+	int side = sk_far_side(i);
+	// the door it is at or on its way to: nothing restarts. Only while it is at a door (SK_MODE_CAMP): a chaser back from a
+	// door keeps RO_CAMP, and a 2 to sk_hunt_cut left it chasing nobody (skFoe -1), which ended the chase as a kill (SKDOWN p-1).
+	// Only on the same side (he may have crossed it), and its wait starts again: the team still wants the door held, and
+	// a cutter whose wait ran out (SK_CUT_TICS) left the hunt while the re-walk kept it in before (DEATHROW, paired runs)
+	if (skMode[p] == SK_MODE_CAMP) if (skRo[RO_CAMP][p]) if (i == skRo[RO_DOOR][p]) if (side == skRo[RO_SIDE][p]) { skRo[RO_CAMPT][p] = t; return 2; }
+	int s = sk_spot_at(sk_dx(i, side), sk_dy(i, side), sk_dz(i, side));
+	if (!sk_go(p, s)) return 0;
+	skMode[p] = SK_MODE_CAMP;
+	skRo[RO_CAMP][p] = 1; skRo[RO_CT][p] = t; skRo[RO_DOOR][p] = i; skRo[RO_SIDE][p] = side; skRo[RO_TRIES][p] = 0;
+	skRo[RO_CUT][p] = cut;
+	skTgt[p] = -1;
+	if (skLog) Log(s:"SKCUT ", d:t, s:" p", d:p, s:" cut ", d:cut, s:" door ", d:i - skMap[skM * SK_MF + SK_M_DOOR0], s:" at ", d:sk_dx(i, side), s:" ", d:sk_dy(i, side),
+		s:" hider at ", d:fx, s:" ", d:fy, s:" seeker on him at ", d:sx, s:" ", d:sy);
+	return 1;
+}
+
+// Call-out i, two others on their way to it: a door beyond the hider from whoever called.
+function int sk_cutoff (int p, int t, int i)
+{
+	int w = SK_BASE_TID + skCall[SK_CL_WHO][i];
+	return sk_camp_at(p, t, skCall[SK_CL_X][i], skCall[SK_CL_Y][i], GetActorX(w) >> 16, GetActorY(w) >> 16, 1);
+}
+
+// The Tactician has just turned on hider h (sk_engage). Another seeker bot already chasing him: the Tactician leaves
+// him to it and traps an exit ahead. Returns 1 when it does.
+function int sk_tact_engage (int p, int t, int h)
+{
+	if (sk_role(p) != SK_ROLE_TACT) return 0;
+	for (int k = 0; k < skBotN; k++)
+	{
+		int q = skBots[k];
+		if (q == p || skMode[q] != SK_MODE_CHASE || skFoe[q] != h) continue;
+		if (GetActorProperty(SK_BASE_TID + q, APROP_Health) <= 0) continue;
+		// On its way to a door or at it already (sk_engage has made it a chaser this tic): near, he came its way and
+		// it fights; further off it keeps to its door and has only called him out. It picked a new door at every
+		// sight before, four times in four seconds (DEATHROW, offline, 2026-12-10).
+		if (skRo[RO_CAMP][p])
+		{
+			if (sk_abs((skSaw[SK_SAW_X][p] >> 16) - (GetActorX(0) >> 16)) + sk_abs((skSaw[SK_SAW_Y][p] >> 16) - (GetActorY(0) >> 16)) < SK_TACT_FIGHT)
+			{
+				skRo[RO_CAMP][p] = 0;
+				return 0;
+			}
+			skMode[p] = SK_MODE_CAMP;
+			return 1;
+		}
+		if (sk_camp_at(p, t, skSaw[SK_SAW_X][p] >> 16, skSaw[SK_SAW_Y][p] >> 16, GetActorX(SK_BASE_TID + q) >> 16, GetActorY(SK_BASE_TID + q) >> 16, 0))
+			return 1;
+		return 0;
+	}
+	return 0;
+}
+
+function void sk_camp_end (int p, int t, str why)
+{
+	if (skLog) Log(s:"SKCAMPEND ", d:t, s:" p", d:p, s:" ", s:why, s:" step ", d:skRo[RO_CAMP][p], s:" after ", d:(t - skRo[RO_CT][p]) / 35, s:" s");
+	sk_stop(p);
+	skRo[RO_LASTDOOR][p] = skRo[RO_DOOR][p];
+	skRo[RO_CAMP][p] = 0; skRo[RO_CT][p] = t + 35;
+	if (!skRo[RO_CUT][p]) if (!CheckWeapon("Tactician_Machinegun")) SetWeapon("Tactician_Machinegun");
+	skRo[RO_CUT][p] = 0;
+	skMode[p] = SK_MODE_SEARCH;
+	skMyArea[p] = -1;
+}
+
+function void sk_camp_step (int p, int t, int step)
+{
+	skRo[RO_CAMP][p] = step; skRo[RO_CT][p] = t; skRo[RO_STILL][p] = 0;
+}
+
+// The way across the door from the side it waits on (a turn, fixed point)
+function int sk_door_yaw (int i, int side)
+{
+	int a = sk_ddir(i) * 0.125;
+	if (side) a += 0.5;
+	return a & 0xFFFF;
+}
+
+// One tic at its door: walk there, a tripbomb on the wall beside it (its first ability), back off, the sentry,
+// then wait with an eye on the door. The keys of its own.
+function int sk_camp (int p, int t)
+{
+	int i = skRo[RO_DOOR][p], side = skRo[RO_SIDE][p], step = skRo[RO_CAMP][p];
+	int since = t - skRo[RO_CT][p];
+	int x = GetActorX(0), y = GetActorY(0);
+	int sx = sk_dx(i, side) << 16, sy = sk_dy(i, side) << 16;
+	int across = sk_door_yaw(i, side);
+	int keys = 0, yaw, moved, placed;
+	if (sk_hunt_repick(p, t)) return 0;
+	moved = sk_abs(x - skRo[RO_PX][p]) + sk_abs(y - skRo[RO_PY][p]);
+	skRo[RO_PX][p] = x; skRo[RO_PY][p] = y;
+	if (moved < 0.5) skRo[RO_STILL][p]++; else skRo[RO_STILL][p] = 0;
+	switch (step)
+	{
+	case 1:                                            // the walk to its side of the door
+		sk_view(p, skMoveAng[p], 0, SK_TURN_LOOK, SK_PITCH_MAX);
+		if (skWalkEnd[p] == 3 || since > 35 * 30) { sk_camp_end(p, t, "noway"); return 0; }
+		if (skWalkEnd[p] || !skWalk[p] || sk_abs(x - sx) + sk_abs(y - sy) < 80.0)
+		{
+			skWalkEnd[p] = 0;
+			sk_stop(p);
+			sk_camp_step(p, t, 2);
+		}
+		return 0;
+	case 2:                                            // onto the door's cell
+		yaw = VectorAngle(sx - x, sy - y);
+		if (sk_abs(x - sx) + sk_abs(y - sy) < 16.0 || since > 35)
+		{
+			sk_camp_step(p, t, 3);
+			return 0;
+		}
+		sk_view(p, yaw, 0, SK_TURN_FIGHT, SK_PITCH_MAX);
+		if (sk_abs(sk_adiff(yaw, skViewAng[p])) < 0.06) keys = 60;
+		return keys;
+	case 3:                                            // (a mine in the doorway until 2026-12-11: the first ability is the tripbomb now)
+		if (skRo[RO_CUT][p]) { sk_camp_step(p, t, 7); return 0; }      // a chaser cutting him off has no traps
+		sk_camp_step(p, t, 4);
+		return 0;
+	case 4:                                            // to the wall beside the door
+		{
+			int w = sk_dwall(i) >> (side * 2);
+			if (!(w & 3)) { sk_camp_step(p, t, 7); return 0; }
+			int jamb = across + 0.25;                       // the door's left (seen from side a: d + 90 degrees)
+			if (side) jamb = across - 0.25;
+			if (!(w & 1)) jamb += 0.5;
+			if (skRo[RO_TRIES][p] == 1) jamb += 0.02;
+			jamb &= 0xFFFF;
+			sk_view(p, jamb, 0, SK_TURN_FIGHT, SK_PITCH_MAX);
+			if (sk_abs(sk_adiff(jamb, skViewAng[p])) < 0.02) keys = 50;
+			// the jamb is read from the data's cells; no wall within reach of the door: no tripbomb here
+			if (sk_abs(x - sx) + sk_abs(y - sy) > SK_JAMB_REACH)
+			{
+				if (skLog) Log(s:"SKTRIP ", d:t, s:" p", d:p, s:" nowall door ", d:i - skMap[skM * SK_MF + SK_M_DOOR0], s:" at ", d:x >> 16, s:" ", d:y >> 16);
+				skDoor[i * 3 + 2] &= ~(3 << (side * 2));         // no wall there after all: not picked for it again this round
+				sk_camp_step(p, t, 7);
+				return 0;
+			}
+			if ((since > 8 && skRo[RO_STILL][p] >= 3) || since > 45) sk_camp_step(p, t, 5);
+			return keys;
+		}
+	case 5:                                            // the first ability: tripbombPlace (src Tactician.acs) takes the wall it aims at, within 128 units
+		if (since < 6)                                      // a moment to steady its aim, as a player takes
+		{
+			skRo[RO_AMMO][p] = CheckInventory("TripbombCount");
+			return 0;
+		}
+		if (since == 6)
+		{
+			if (sk_ability_ready(5, 1)) ACS_NamedExecuteAlways("HNS_ActivateAbility", 0, 1);
+			else skRo[RO_CT][p]++;                              // its last bomb's cooldown still runs (3 s): this step again next tic
+			return 0;
+		}
+		if (since < 10) return 0;
+		// placed: one more on the walls. With all of them out already the new one took its oldest's place and the
+		// number stayed: then the cooldown tells, which only a bomb on the wall starts
+		placed = CheckInventory("TripbombCount") > skRo[RO_AMMO][p];
+		if (!placed)
+			if (skRo[RO_AMMO][p] >= GetAmmoCapacity("TripbombCount")) placed = !sk_ability_ready(5, 1);
+		if (placed)
+		{
+			if (skLog) Log(s:"SKTRIP ", d:t, s:" p", d:p, s:" placed door ", d:i - skMap[skM * SK_MF + SK_M_DOOR0], s:" at ", d:x >> 16, s:" ", d:y >> 16, s:" ", d:GetActorZ(0) >> 16);
+			sk_camp_step(p, t, 7);
+		}
+		else if (skRo[RO_TRIES][p]++ < 1) sk_camp_step(p, t, 4);
+		else
+		{
+			if (skLog) Log(s:"SKTRIP ", d:t, s:" p", d:p, s:" failed door ", d:i - skMap[skM * SK_MF + SK_M_DOOR0], s:" at ", d:x >> 16, s:" ", d:y >> 16, s:" ", d:GetActorZ(0) >> 16);
+			sk_camp_step(p, t, 7);
+		}
+		return 0;
+	case 7:                                            // back off from the door, out of the laser's line
+		{
+			SetWeapon("Tactician_Machinegun");
+			int bx = (sx >> 16) - (SK_CAMP_BACK * cos(across) >> 16), by = (sy >> 16) - (SK_CAMP_BACK * sin(across) >> 16);
+			int s = sk_spot_at(bx, by, GetActorZ(0) >> 16);
+			if (s >= 0)
+				if (sk_spl(s) != sk_dpl(i, 1 - side))
+					if (sk_go(p, s)) { sk_camp_step(p, t, 8); return 0; }
+			sk_camp_step(p, t, 9);
+			return 0;
+		}
+	case 8:                                            // on its way back (looking at the door over its shoulder now and then)
+		sk_view(p, skMoveAng[p], 0, SK_TURN_LOOK, SK_PITCH_MAX);
+		if (skWalkEnd[p] || !skWalk[p] || since > 35 * 6)
+		{
+			skWalkEnd[p] = 0;
+			sk_stop(p);
+			sk_camp_step(p, t, 9);
+		}
+		return 0;
+	case 9:                                            // the sentry, between it and the door
+		yaw = VectorAngle(sx - x, sy - y);
+		sk_view(p, yaw, 0, SK_TURN_FIGHT, SK_PITCH_MAX);
+		if (sk_abs(sk_adiff(yaw, skViewAng[p])) > 0.01 && since < 35) return 0;
+		if (sk_ability_ready(5, 2))
+		{
+			ACS_NamedExecuteAlways("HNS_ActivateAbility", 0, 2);
+			if (skLog) Log(s:"SKSENTRY ", d:t, s:" p", d:p, s:" door ", d:i - skMap[skM * SK_MF + SK_M_DOOR0], s:" at ", d:x >> 16, s:" ", d:y >> 16);
+		}
+		skRo[RO_CAMPT][p] = t;
+		skLookUntil[p] = t + Random(30, 70);
+		sk_camp_step(p, t, 10);
+		return 0;
+	}
+	// waiting: an eye on the door, now and then a glance aside
+	if (t >= skLookUntil[p])
+	{
+		skLookYaw[p] = VectorAngle(sx - x, sy - y);
+		if (Random(0, 99) < 30) skLookYaw[p] = (skLookYaw[p] + Random(-0.12, 0.12)) & 0xFFFF;
+		skLookPitch[p] = 0;
+		skLookUntil[p] = t + Random(25, 80);
+	}
+	sk_view(p, skLookYaw[p], skLookPitch[p], SK_TURN_LOOK, SK_PITCH_MAX);
+	int wait = t - skRo[RO_CAMPT][p];
+	if (wait > SK_CAMP_TICS) { sk_camp_end(p, t, "time"); return 0; }
+	if (skRo[RO_CUT][p]) if (wait > SK_CUT_TICS) { sk_camp_end(p, t, "cut"); return 0; }
+	if (wait > SK_CAMP_MOVE && (t % 35) == 0)
+		if (sk_focus(p, t))
+			if (skCall[5][SK_Q_C])                          // a Scouter only walking its search elsewhere does not move it
+			if (sk_abs(skCall[5][SK_Q_X] - (sx >> 16)) + sk_abs(skCall[5][SK_Q_Y] - (sy >> 16)) > SK_CAMP_FAR) { sk_camp_end(p, t, "moved"); return 0; }
+	return 0;
+}
+
+// ---- the hooks (bots/SEEKER.acs sk_seeker)
+
+// Searching. 1 when the role steers this tic instead of the search.
+function int sk_role_search (int p, int t)
+{
+	int r = sk_role(p);
+	if (r == SK_ROLE_SCOUT) return sk_scout(p, t);
+	if (r == SK_ROLE_TACT)
+	{
+		if (sk_tact(p, t)) return 1;
+		return 0;
+	}
+	return sk_listen(p, t);
+}
+
+// Looking round a place. 1 when the role steers this tic.
+function int sk_role_around (int p, int t)
+{
+	int r = sk_role(p);
+	if (r == SK_ROLE_SCOUT) return sk_scout(p, t);
+	if (r == SK_ROLE_CHASE) return sk_listen(p, t);
+	return 0;
+}
+
+// The keys of this tic, last: in flight the jetpack's (and the trigger, in a chase).
+function int sk_role_keys (int p, int t, int keys)
+{
+	int ph = skRo[RO_JET][p];
+	if (!ph) return keys;
+	if (!sk_jet_may(p)) return keys;           // off the walk data and stood: no refuel stand there, its own keys
+	if (skMode[p] == SK_MODE_HOLD) { skRo[RO_JET][p] = 0; return keys; }
+	if (ph == 6)                               // walking to a spot to refuel: the legs walk
+	{
+		int s = skRo[RO_RFS][p];
+		if (sk_abs(sk_sx(s) - (GetActorX(0) >> 16)) + sk_abs(sk_sy(s) - (GetActorY(0) >> 16)) >= 48)
+			if (t - skRo[RO_RFT][p] <= SK_REFUEL_WALK)
+				if (skWalk[p]) return keys & ~(SK_K_FIRE | SK_K_JUMP);
+		skRo[RO_JET][p] = 5; skRo[RO_RFT][p] = t;
+		if (skLog) Log(s:"SKJETSTAND ", d:t, s:" p", d:p, s:" at ", d:GetActorX(0) >> 16, s:" ", d:GetActorY(0) >> 16, s:" fuel ", d:CheckInventory("JetFuel"));
+	}
+	sk_stop(p);
+	// no fire while it stands to refuel (a shot ends the still stand the refuel needs: Scouter.dec Missile), nor
+	// flying short of JetFuel (held fire takes more)
+	if (skRo[RO_JET][p] == 5) keys &= ~SK_K_FIRE;
+	if (CheckInventory("JetFuel") < SK_JET_FIREFUEL) keys &= ~SK_K_FIRE;
+	return (keys & SK_K_FIRE) | sk_jet(p, t);
+}
